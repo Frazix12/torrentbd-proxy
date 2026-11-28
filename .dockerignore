@@ -1,5 +1,6 @@
 .git
 .env
+.env.*
 node_modules
 *.log
 src/test
@@ -7,3 +8,7 @@ README.md
 .github
 coverage
 dist
+docs/
+.worktrees/
+.superpowers/
+.gitignore

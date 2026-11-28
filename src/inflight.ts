@@ -23,6 +23,3 @@ export async function singleFlight<T>(
   return promise;
 }
 
-export function inFlightSize(): number {
-  return inFlight.size;
-}

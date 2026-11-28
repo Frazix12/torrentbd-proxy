@@ -34,8 +34,12 @@ function buildCategoryElements(): string {
 
   for (const cat of CATEGORIES) {
     const parentId = Math.floor(cat.torznabId / 1000) * 1000;
-    if (!parents.has(parentId)) parents.set(parentId, new Set());
-    parents.get(parentId)!.add(cat.torznabId);
+    let children = parents.get(parentId);
+    if (!children) {
+      children = new Set<number>();
+      parents.set(parentId, children);
+    }
+    children.add(cat.torznabId);
   }
 
   return [...parents.entries()]

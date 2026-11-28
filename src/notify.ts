@@ -4,6 +4,7 @@
 // No-op when NOTIFY_WEBHOOK_URL is not set.
 
 import { config } from "./config";
+import { logger, safeError } from "./logger";
 
 const DEDUPE_WINDOW_MS = 10 * 60 * 1000;
 const recentNotifications = new Map<string, number>();
@@ -32,7 +33,7 @@ async function post(url: string, init: RequestInit): Promise<void> {
     try {
       await fetch(url, { ...init, signal: AbortSignal.timeout(5000) });
     } catch (err) {
-      console.error("[notify] Webhook failed:", err);
+      logger.error("notify", `Webhook failed: ${safeError(err)}`);
     }
   }
 }

@@ -7,10 +7,9 @@ COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 WORKDIR /opt/torrentbd
 
 COPY package.json bun.lock* ./
-RUN bun install --frozen-lockfile
+RUN bun install --frozen-lockfile --production
 
 COPY src ./src
-COPY tsconfig.json ./
 
 EXPOSE 6950
 

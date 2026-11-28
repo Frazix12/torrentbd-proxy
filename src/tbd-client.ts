@@ -6,7 +6,7 @@
 
 import { config } from "./config";
 import { getSessionHeaders, invalidateSession } from "./session";
-import { logger } from "./logger";
+import { logger, safeError } from "./logger";
 import { metrics } from "./metrics";
 
 const BASE = config.tbdBaseUrl;
@@ -267,7 +267,7 @@ export async function checkDownloadConnectivity(
       ok: false,
       status: 0,
       latencyMs: Date.now() - start,
-      error: String(err),
+      error: safeError(err),
     };
   }
 }

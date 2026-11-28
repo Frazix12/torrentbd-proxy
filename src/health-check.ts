@@ -12,7 +12,7 @@ import {
 import { parseSearchResults, parseBrowseResults } from "./parser";
 import { buildCapsXml } from "./torznab";
 import { notify } from "./notify";
-import { safeError } from "./logger";
+import { logger, safeError } from "./logger";
 
 const consecutiveFailures = new Map<string, number>();
 const notifiedFailures = new Set<string>();
@@ -53,7 +53,7 @@ function setFeatureResult(
 }
 
 export async function runAllFeatureChecks(): Promise<void> {
-  console.log("[health-check] Starting automated feature verification...");
+  logger.info("health-check", "Starting automated feature verification");
 
   // 1. Session & Cloudflare Clearance — validate cookies AND session state.
   const sessionStart = Date.now();
@@ -196,7 +196,7 @@ export async function runAllFeatureChecks(): Promise<void> {
     );
   }
 
-  console.log("[health-check] Automated feature verification complete.");
+  logger.info("health-check", "Automated feature verification complete.");
 }
 
 let checkIntervalTimer: ReturnType<typeof setInterval> | null = null;
@@ -208,7 +208,7 @@ export function startPeriodicHealthChecks(intervalMinutes = 30): void {
   // Run first check shortly after startup
   initialTimer = setTimeout(() => {
     runAllFeatureChecks().catch((err) => {
-      console.error("[health-check] Initial check error:", err);
+      logger.error("health-check", `Initial check error: ${safeError(err)}`);
     });
   }, 4000);
 
@@ -218,7 +218,7 @@ export function startPeriodicHealthChecks(intervalMinutes = 30): void {
 
   checkIntervalTimer = setInterval(() => {
     runAllFeatureChecks().catch((err) => {
-      console.error("[health-check] Scheduled check error:", err);
+      logger.error("health-check", `Scheduled check error: ${safeError(err)}`);
     });
   }, intervalMs);
 }

@@ -65,6 +65,10 @@ export const config = {
   logLevel: (process.env.LOG_LEVEL ?? "info").toLowerCase(),
   rateLimitMax: numberEnv("RATE_LIMIT_MAX", 30),
   rateLimitWindowMs: numberEnv("RATE_LIMIT_WINDOW_MS", 60_000),
+  loginFailureCooldownMs: Math.max(
+    5_000,
+    numberEnv("LOGIN_FAILURE_COOLDOWN_MS", 30_000),
+  ),
   // CloakBrowser 0.7.x requires a license key on every launch. The free tier
   // allows exactly one concurrent browser session.
   cloakLicenseKey: process.env.CLOAKBROWSER_LICENSE_KEY ?? "",

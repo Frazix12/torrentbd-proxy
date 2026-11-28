@@ -3,7 +3,7 @@
 // dashboard UI used by Prowlarr and by humans.
 
 import { Hono } from "hono";
-import type { Context, Next } from "hono";
+import type { Context } from "hono";
 import { config, validateRuntimeConfig } from "./config";
 import { torznabCatsToGroups } from "./categories";
 import {
@@ -40,7 +40,6 @@ import { metrics, renderPrometheus } from "./metrics";
 import { singleFlight } from "./inflight";
 import { magnetFromTorrent } from "./torrent";
 import { watchRules, evaluateWatchRules } from "./watch-rules";
-import { notify } from "./notify";
 import { invalidateSession, closeSessionContext } from "./session";
 
 validateRuntimeConfig();
@@ -160,6 +159,7 @@ interface SearchResult {
 }
 
 const PAGE_SIZE = 100;
+const SEARCH_TYPES = ["search", "tvsearch", "movie", "music", "book"];
 const SORTABLE_FIELDS = new Set(["added", "size", "seeders", "title"]);
 
 function clampInt(raw: string | undefined, fallback: number, min: number, max: number): number {
@@ -256,29 +256,43 @@ async function runSearch(c: Context): Promise<SearchResult> {
   return { items, proxyBase };
 }
 
-function withUiSecurityHeaders(response: Response): Response {
+async function withUiSecurityHeaders(response: Response): Promise<Response> {
   const headers = new Headers(response.headers);
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("X-Frame-Options", "DENY");
   headers.set("Referrer-Policy", "no-referrer");
+  // A per-response nonce keeps the legacy inline <script> blocks working while
+  // still forbidding injected scripts. External scripts are covered by 'self'.
+  const nonce = crypto.randomUUID().replace(/-/g, "");
   headers.set(
     "Content-Security-Policy",
-    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
-      "img-src 'self' data:; connect-src 'self'; font-src 'self' data:",
+    `default-src 'self'; script-src 'self' 'nonce-${nonce}'; ` +
+      "style-src 'self' 'unsafe-inline'; img-src 'self' data:; " +
+      "connect-src 'self'; font-src 'self' data:",
   );
-  return new Response(response.body, { status: response.status, headers });
+  const contentType = headers.get("Content-Type") ?? "";
+  if (!contentType.includes("text/html")) {
+    return new Response(response.body, { status: response.status, headers });
+  }
+  const html = await response.text();
+  // Only inline scripts (no src=) need the nonce; adding it to external tags
+  // would break the exact markup asserted by the legacy-page tests.
+  const patched = html.replace(/<script(?![^>]*\bsrc=)([^>]*)>/gi, (_m, attrs: string) =>
+    `<script nonce="${nonce}"${attrs}>`,
+  );
+  return new Response(patched, { status: response.status, headers });
 }
 
 async function serveUiFile(name: string, contentType: string): Promise<Response> {
   try {
     const file = Bun.file(new URL(`./ui/${name}`, import.meta.url));
     if (!(await file.exists())) throw new Error("not found");
-    return withUiSecurityHeaders(
+    return await withUiSecurityHeaders(
       new Response(file, { headers: { "Content-Type": contentType } }),
     );
   } catch {
     // UI files are optional at test time — fall back to the legacy dashboard.
-    return withUiSecurityHeaders(
+    return await withUiSecurityHeaders(
       new Response(renderDashboard(), {
         headers: { "Content-Type": "text/html; charset=utf-8" },
       }),
@@ -303,7 +317,16 @@ function createApp(deps?: AppDeps): Hono {
     const logMsg = `${c.req.method} ${c.req.path} -> ${c.res.status} (${durationMs}ms)`;
     logger.info("http", logMsg);
     if (
-      !["/status", "/health", "/metrics", "/api/ui/status"].includes(c.req.path)
+      ![
+        "/status",
+        "/health",
+        "/metrics",
+        "/metrics/prom",
+        "/api/ui/status",
+        "/api/ui/metrics",
+        "/api/ui/config",
+        "/api/ui/reseed-data",
+      ].includes(c.req.path)
     ) {
       runtimeStatus.record("info", logMsg);
     }
@@ -426,7 +449,6 @@ function createApp(deps?: AppDeps): Hono {
       return c.text(buildCapsXml(), 200, XML_CT);
     }
 
-    const SEARCH_TYPES = ["search", "tvsearch", "movie", "music", "book"];
     if (t && SEARCH_TYPES.includes(t)) {
       const ip = getClientIp(c);
       if (!rateLimit(ip)) {
@@ -574,24 +596,29 @@ function createApp(deps?: AppDeps): Hono {
       metrics.rateLimited();
       return c.json({ error: "Rate limit exceeded" }, 429);
     }
-    const { items } = await runSearch(c);
     try {
-      evaluateWatchRules(
-        watchRules,
-        c.req.query("q") ?? "",
-        c.req.query("cat") ?? "",
-        items,
-      );
+      const { items } = await runSearch(c);
+      try {
+        evaluateWatchRules(
+          watchRules,
+          c.req.query("q") ?? "",
+          c.req.query("cat") ?? "",
+          items,
+        );
+      } catch (err) {
+        logger.warn("watch", `Rule evaluation failed: ${safeError(err)}`);
+      }
+      return c.json({
+        items: items.map((item) => ({
+          ...item,
+          // Dashboard-authenticated route — never expose PROXY_API_KEY to the browser.
+          downloadUrl: `/api/ui/download?id=${item.id}`,
+        })),
+      });
     } catch (err) {
-      logger.warn("watch", `Rule evaluation failed: ${safeError(err)}`);
+      logger.error("search", `UI search failed: ${safeError(err)}`);
+      return c.json({ error: safeError(err) }, 502);
     }
-    return c.json({
-      items: items.map((item) => ({
-        ...item,
-        // Dashboard-authenticated route — never expose PROXY_API_KEY to the browser.
-        downloadUrl: `/api/ui/download?id=${item.id}`,
-      })),
-    });
   });
 
   app.route("/api/ui", ui);
@@ -605,6 +632,7 @@ logger.info("startup", `${APP_VERSION} starting on port ${config.port}`);
 
 let reseedFirstTimer: Timer | null = null;
 let reseedIntervalTimer: Timer | null = null;
+let reseedPollingTimer: ReturnType<typeof setInterval> | null = null;
 
 function startPeriodicReseedSync(intervalHours: number): void {
   const ms = Math.max(1, intervalHours) * 60 * 60 * 1000;
@@ -621,6 +649,7 @@ export async function shutdown(): Promise<void> {
   logger.info("shutdown", "Stopping background work and closing resources");
   if (reseedFirstTimer) clearTimeout(reseedFirstTimer);
   if (reseedIntervalTimer) clearInterval(reseedIntervalTimer);
+  if (reseedPollingTimer) clearInterval(reseedPollingTimer);
   stopPeriodicHealthChecks();
   await closeSessionContext();
   try {
@@ -643,7 +672,7 @@ export async function shutdown(): Promise<void> {
 if (process.env.NODE_ENV !== "test") {
   startPeriodicHealthChecks(config.healthCheckIntervalMinutes);
   startPeriodicReseedSync(config.reseedSyncIntervalHours);
-  reseedSynchronizer.startPolling(300_000);
+  reseedPollingTimer = reseedSynchronizer.startPolling(300_000);
   const handleSignal = (signal: string) => {
     void shutdown()
       .then(() => {

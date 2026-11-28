@@ -11,6 +11,7 @@ import type { ReseedStore } from "./reseed-store";
 import { runtimeStatus, type StatusLevel } from "./status";
 import { notify } from "./notify";
 import { safeError } from "./logger";
+import { config } from "./config";
 
 export interface ReseedSyncDeps {
   baseUrl?: string;
@@ -35,8 +36,7 @@ async function defaultFetchPage(url?: string): Promise<string> {
 export async function syncReseedRequests(
   deps: ReseedSyncDeps,
 ): Promise<number> {
-  const baseUrl =
-    deps.baseUrl ?? (process.env.TBD_BASE_URL || "https://www.torrentbd.net");
+  const baseUrl = deps.baseUrl ?? config.tbdBaseUrl;
   const fetchPage = deps.fetchPage ?? defaultFetchPage;
   const parsePage = deps.parsePage ?? parseReseedPage;
   const now = deps.now ?? (() => new Date().toISOString());

@@ -29,14 +29,18 @@ Optional tuning (defaults shown):
 
 | Variable | Default | Description |
 |---|---|---|
+| `TBD_BASE_URL` | `https://www.torrentbd.net` | Upstream site URL |
 | `CACHE_TTL_SECONDS` | `300` | How long search results are cached |
 | `HEALTH_CHECK_INTERVAL_MINUTES` | `30` | How often feature health checks run |
 | `RESEED_SYNC_INTERVAL_HOURS` | `6` | How often reseed requests are synced |
 | `NOTIFY_WEBHOOK_URL` | _(empty)_ | Webhook for failure alerts — supports ntfy.sh, Discord, Slack |
-| `PORT` | `6950` | Listening port |
-| `CLOAK_PROFILE_DIR` | `/data/cloak-profile` | Persistent browser profile path |
+| `HEALTH_SEARCH_QUERY` | `Spider` | Search term used by the health probe (override if it ever returns no results) |
+| `LOGIN_FAILURE_COOLDOWN_MS` | `30000` | Minimum wait between failed login attempts |
+| `HEADLESS` | _(unset)_ | Set to `true` to force headless CloakBrowser (not recommended) |
 | `CACHE_DB_PATH` | `<profile>/cache.sqlite` | Override cache database path |
 | `RESEED_DB_PATH` | `<profile>/reseed.sqlite` | Override reseed database path |
+
+`PORT` (6950) and `CLOAK_PROFILE_DIR` (`/data/cloak-profile`) are fixed by `docker-compose.yml`; edit the compose file instead of `.env`. When running outside Docker you must also export `TZ` in the process environment so the browser fingerprint matches the visitor IP.
 
 **2. Build & run**
 
@@ -62,13 +66,13 @@ The dashboard is a dependency-free SPA served directly by the proxy at `/` (asse
 | **Activity** | Full event log with level filtering |
 | **Settings** | Connection details, dashboard-key management and a "Test connection" action |
 
-Set `DASHBOARD_API_KEY` in `.env` and rebuild to require a login key for every dashboard and admin route — the UI shows a login screen on first load, stores the key in your browser's `localStorage` and sends it as `X-Dashboard-Key`. A compact **Log out** button appears in the sidebar footer only when authentication is enabled; clicking it clears the stored key. Leave `DASHBOARD_API_KEY` blank for the current open-LAN behaviour (no login screen, no logout button). **Recommended:** set a key *and* bind the compose port to localhost (`127.0.0.1:6950:6950`) whenever the proxy is reachable beyond your own machine.
+Set `DASHBOARD_API_KEY` in `.env` and recreate the container (`docker compose up -d`; no rebuild needed) to require a login key for every dashboard data/admin route — the UI shows a login screen on first load, stores the key in your browser's `localStorage` and sends it as `X-Dashboard-Key`. A compact **Log out** button appears in the sidebar footer only when authentication is enabled; clicking it clears the stored key. Leave `DASHBOARD_API_KEY` blank for the current open-LAN behaviour (no login screen, no logout button). **Recommended:** set a key *and* bind the compose port to localhost (`127.0.0.1:6950:6950`) whenever the proxy is reachable beyond your own machine.
 
 Additional hardening options:
 
 | Variable | Default | Description |
 |---|---|---|
-| `DASHBOARD_API_KEY` | _(empty)_ | Guards `/`, `/status`, `/reseed*`, `/test`, `/metrics` and `/api/ui/*` |
+| `DASHBOARD_API_KEY` | _(empty)_ | Guards `/status`, `/reseed*`, `/test`, `/metrics`, `/metrics/prom` and `/api/ui/*` (the SPA shell and its assets are intentionally public so the login screen can load) |
 | `PUBLIC_BASE_URL` | _(empty)_ | Canonical URL used in Torznab enclosure links; prevents Host-header spoofing |
 | `TRUST_PROXY` | `false` | Trust `X-Forwarded-For` for rate limiting (only behind a trusted proxy) |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error` |

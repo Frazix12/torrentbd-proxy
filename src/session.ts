@@ -27,10 +27,6 @@ interface Session {
 const CLOAK_FINGERPRINT = "12345";
 const TOTP_PERIOD_SECONDS = 30;
 const TOTP_HEADROOM_SECONDS = 5;
-const LOGIN_COOLDOWN_MS = Math.max(
-  5_000,
-  Number(process.env.LOGIN_FAILURE_COOLDOWN_MS) || 30_000,
-);
 
 // TorrentBD's real auth cookie is `ts_argon`. `user`/`x_auth` are kept for
 // compatibility with older site versions and profiles.
@@ -391,7 +387,7 @@ async function ensureSession(): Promise<void> {
         })
         .catch((err) => {
           if (myGeneration === generation) {
-            loginCooldownUntil = Date.now() + LOGIN_COOLDOWN_MS;
+            loginCooldownUntil = Date.now() + config.loginFailureCooldownMs;
           }
           throw err;
         })
@@ -453,14 +449,20 @@ export async function closeSessionContext(): Promise<void> {
   const current = activeContext;
   activeContext = null;
   if (!current) return;
+  let closeTimer: ReturnType<typeof setTimeout> | null = null;
   try {
     await Promise.race([
       current.close(),
-      new Promise((_, reject) =>
-        setTimeout(() => reject(new Error("browser close timeout")), 5000),
-      ),
+      new Promise((_, reject) => {
+        closeTimer = setTimeout(
+          () => reject(new Error("browser close timeout")),
+          5000,
+        );
+      }),
     ]);
   } catch (err) {
     logger.warn("session", `Browser close failed: ${safeError(err)}`);
+  } finally {
+    if (closeTimer) clearTimeout(closeTimer);
   }
 }

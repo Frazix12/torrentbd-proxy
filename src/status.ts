@@ -89,9 +89,6 @@ export function createRuntimeStatus(maxEvents = 50) {
       lastLoginAt = new Date().toISOString();
       lastError = null;
     },
-    clearError() {
-      lastError = null;
-    },
     setFeatureStatus(id: string, update: Partial<FeatureStatus>) {
       if (!features[id]) {
         features[id] = {

@@ -38,7 +38,6 @@ export function createWatchRulesStore(dbPath: string = config.cacheDbPath) {
     "INSERT INTO watch_rules (query, category, sort, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)",
   );
   const deleteStmt = db.prepare("DELETE FROM watch_rules WHERE id = ?");
-  const enableStmt = db.prepare("UPDATE watch_rules SET enabled = ?, updated_at = ? WHERE id = ?");
   const seenStmt = db.prepare(
     "UPDATE watch_rules SET last_seen_hash = ?, updated_at = ? WHERE id = ?",
   );
@@ -74,14 +73,11 @@ export function createWatchRulesStore(dbPath: string = config.cacheDbPath) {
     remove(id: number): boolean {
       return deleteStmt.run(id).changes > 0;
     },
-    setEnabled(id: number, enabled: boolean): boolean {
-      return enableStmt.run(enabled ? 1 : 0, new Date().toISOString(), id).changes > 0;
-    },
     list(): WatchRule[] {
       const rows = db
         .prepare("SELECT * FROM watch_rules ORDER BY created_at DESC LIMIT 100")
         .all() as Record<string, unknown>[];
-      return rows.map((row) => map(row)!);
+      return rows.map((row) => map(row)).filter((r): r is WatchRule => Boolean(r));
     },
     updateSeen(id: number, hash: string): void {
       seenStmt.run(hash, new Date().toISOString(), id);
