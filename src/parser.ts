@@ -18,9 +18,10 @@ export interface TorrentItem {
   downloadPath: string;
 }
 
-// Parses "8.83 GiB", "1.23 GB", "512 MB" etc. to bytes.
-function parseSize(text: string): number {
-  const clean = text.replace(/[^\d.A-Za-z]/g, " ").trim();
+// Parses "8.83 GiB", "1,024 MB", "512 MB" etc. to bytes. Commas are
+// thousands separators on TorrentBD, not decimal separators.
+export function parseSize(text: string): number {
+  const clean = text.replace(/,/g, "").replace(/[^\d.A-Za-z]/g, " ").trim();
   const match = clean.match(/([\d.]+)\s*(TiB|GiB|MiB|KiB|TB|GB|MB|KB)/i);
   if (!match) return 0;
   const num = parseFloat(match[1]);
@@ -30,35 +31,54 @@ function parseSize(text: string): number {
     MIB: 1024 ** 2,
     GIB: 1024 ** 3,
     TIB: 1024 ** 4,
-    KB: 1000,
-    MB: 1000 ** 2,
-    GB: 1000 ** 3,
-    TB: 1000 ** 4,
+    KB: 1024,
+    MB: 1024 ** 2,
+    GB: 1024 ** 3,
+    TB: 1024 ** 4,
   };
   return Math.round(num * (units[unit] ?? 0));
 }
 
 // Extracts integer from text containing a material-icon + number.
-function parseCount(text: string): number {
+export function parseCount(text: string): number {
   const match = text.replace(/[^\d]/g, " ").trim().match(/(\d+)/);
   return match ? parseInt(match[1], 10) : 0;
 }
 
 // Extracts torrent ID from href like "torrents-details.php?id=1279583&hit=1"
-function extractId(href: string): string {
+export function extractId(href: string): string {
   return new URLSearchParams(href.split("?")[1] ?? "").get("id") ?? "";
 }
 
 // Normalizes download href to "download.php?id=X"
-function extractDownloadPath(href: string): string {
+export function extractDownloadPath(href: string): string {
   const match = href.match(/download\.php\?id=(\d+)/);
   return match ? `download.php?id=${match[1]}` : href;
 }
 
-// Parses a date string like "2025-09-24 08:42 PM" to a Date.
-function parseDate(dateStr: string): Date {
-  const d = new Date(dateStr);
-  return isNaN(d.getTime()) ? new Date() : d;
+// Parses a date string like "2025-09-24 08:42 PM" to a Date. Explicit parsing
+// avoids implementation-defined Date behavior; invalid input yields epoch 0
+// instead of "now", so stale data never masquerades as fresh.
+export function parseDate(dateStr: string): Date {
+  const value = (dateStr ?? "").trim();
+  const explicit = value.match(
+    /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?\s*(AM|PM)?$/i,
+  );
+  if (explicit) {
+    const year = Number(explicit[1]);
+    const month = Number(explicit[2]) - 1;
+    const day = Number(explicit[3]);
+    let hour = Number(explicit[4] ?? 0);
+    const minute = Number(explicit[5] ?? 0);
+    const second = Number(explicit[6] ?? 0);
+    const meridiem = explicit[7]?.toUpperCase();
+    if (meridiem === "AM" && hour === 12) hour = 0;
+    if (meridiem === "PM" && hour < 12) hour += 12;
+    const d = new Date(year, month, day, hour, minute, second);
+    if (!isNaN(d.getTime())) return d;
+  }
+  const fallback = new Date(value);
+  return isNaN(fallback.getTime()) ? new Date(0) : fallback;
 }
 
 // Parses ajsearch.php HTML (table.kuddus-torrents-table) → TorrentItem[]

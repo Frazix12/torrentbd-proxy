@@ -4,7 +4,7 @@
 
 import { Hono } from "hono";
 import type { Context, Next } from "hono";
-import { config } from "./config";
+import { config, validateRuntimeConfig } from "./config";
 import { torznabCatsToGroups } from "./categories";
 import {
   searchTorrents,
@@ -24,19 +24,29 @@ import { cache } from "./cache";
 import { runtimeStatus } from "./status";
 import { renderDashboard } from "./dashboard";
 import { renderReseedDashboard } from "./reseed-dashboard";
-import { runAllFeatureChecks, startPeriodicHealthChecks } from "./health-check";
+import {
+  runAllFeatureChecks,
+  startPeriodicHealthChecks,
+  stopPeriodicHealthChecks,
+} from "./health-check";
 import { rateLimit, getClientIp } from "./rate-limit";
 import {
   requireApiKey,
   requireDashboardAuth,
   dashboardAuthRequired,
 } from "./auth";
-import { logger, redact } from "./logger";
-import { metrics } from "./metrics";
+import { logger, redact, safeError } from "./logger";
+import { metrics, renderPrometheus } from "./metrics";
 import { singleFlight } from "./inflight";
+import { magnetFromTorrent } from "./torrent";
+import { watchRules, evaluateWatchRules } from "./watch-rules";
+import { notify } from "./notify";
+import { invalidateSession, closeSessionContext } from "./session";
+
+validateRuntimeConfig();
 
 const XML_CT = { "Content-Type": "application/xml; charset=utf-8" };
-const APP_VERSION = "1.1.0";
+const APP_VERSION = "1.2.0";
 
 let reseedStore = createReseedStore(config.reseedDbPath);
 let reseedSynchronizer = createReseedSynchronizer({
@@ -60,23 +70,40 @@ async function torrentDownloadResponse(
   id: string,
   downloader: typeof downloadTorrent = downloadTorrent,
 ): Promise<Response> {
+  if (!/^\d+$/.test(id)) {
+    return new Response("Invalid torrent id", { status: 400 });
+  }
   try {
     metrics.download();
     const upstream = await downloader(id);
-    return new Response(upstream.body, {
-      status: upstream.status,
-      headers: {
-        "Content-Type":
-          upstream.headers.get("Content-Type") ?? "application/x-bittorrent",
-        "Content-Disposition":
-          upstream.headers.get("Content-Disposition") ??
-          `attachment; filename="${id}.torrent"`,
-      },
-    });
+    const contentType =
+      upstream.headers.get("Content-Type") ?? "application/x-bittorrent";
+    // A Cloudflare challenge page must never be handed to a download client
+    // with a .torrent filename.
+    if (/text\/html|text\/plain/i.test(contentType)) {
+      invalidateSession();
+      return new Response("Upstream returned a challenge page", {
+        status: 502,
+      });
+    }
+    const bytes = new Uint8Array(await upstream.arrayBuffer());
+    const headers: Record<string, string> = {
+      "Content-Type": contentType,
+      "Content-Disposition":
+        upstream.headers.get("Content-Disposition") ??
+        `attachment; filename="${id}.torrent"`,
+    };
+    try {
+      headers["X-Magnet-Link"] = magnetFromTorrent(bytes);
+    } catch {
+      // Upstream payload was not a valid .torrent; the body is still returned.
+    }
+    return new Response(bytes, { status: upstream.status, headers });
   } catch (err) {
-    logger.error("download", `Error downloading ${id}: ${String(err)}`);
-    runtimeStatus.record("error", `[download] Error: ${String(err)}`);
-    return new Response(`Download failed: ${String(err)}`, { status: 502 });
+    const message = safeError(err);
+    logger.error("download", `Error downloading ${id}: ${message}`);
+    runtimeStatus.record("error", `[download] Error: ${message}`);
+    return new Response("Download failed", { status: 502 });
   }
 }
 
@@ -94,8 +121,11 @@ function getProxyBase(c: Context): string {
   if (!/^[A-Za-z0-9.\-:[\]]+$/.test(rawHost)) {
     return `http://localhost:${config.port}`;
   }
-  const proto = c.req.header("x-forwarded-proto")?.toLowerCase();
-  const scheme = proto === "https" || proto === "http" ? proto : "http";
+  // Only honor forwarded headers from an explicitly trusted reverse proxy.
+  const forwarded = config.trustProxy
+    ? c.req.header("x-forwarded-proto")?.split(",")[0]?.trim()?.toLowerCase()
+    : undefined;
+  const scheme = forwarded === "https" || forwarded === "http" ? forwarded : "http";
   return `${scheme}://${rawHost}`;
 }
 
@@ -129,56 +159,99 @@ interface SearchResult {
   proxyBase: string;
 }
 
+const PAGE_SIZE = 100;
+const SORTABLE_FIELDS = new Set(["added", "size", "seeders", "title"]);
+
+function clampInt(raw: string | undefined, fallback: number, min: number, max: number): number {
+  const parsed = Number.parseInt(raw ?? "", 10);
+  return Number.isFinite(parsed) ? Math.min(max, Math.max(min, parsed)) : fallback;
+}
+
+function sortItems(items: TorrentItem[], sort: string | undefined): TorrentItem[] {
+  if (!sort || !SORTABLE_FIELDS.has(sort)) return items;
+  return [...items].sort((a, b) => {
+    if (sort === "title") return a.title.localeCompare(b.title);
+    if (sort === "size") return (b.sizeBytes ?? 0) - (a.sizeBytes ?? 0);
+    if (sort === "seeders") return (b.seeders ?? 0) - (a.seeders ?? 0);
+    return b.publishDate.getTime() - a.publishDate.getTime();
+  });
+}
+
 /** Shared search pipeline used by both Torznab XML and the UI JSON endpoint. */
 async function runSearch(c: Context): Promise<SearchResult> {
   const query = buildSearchQuery(c);
   const cats = c.req.query("cat");
-  const offset = parseInt(c.req.query("offset") ?? "0", 10);
-  const tbdPage = Number.isFinite(offset) ? Math.floor(offset / 100) + 1 : 1;
+  const sort = c.req.query("sort") ?? undefined;
+  const limit = clampInt(c.req.query("limit"), 100, 1, 100);
+  const offset = clampInt(c.req.query("offset"), 0, 0, 10_000);
   const proxyBase = getProxyBase(c);
 
-  // Cache parsed items rather than final XML: one entry per query, no host
-  // fragmentation, and enclosure URLs are always built for the current host.
-  const cacheKey = `items|${query}|${cats ?? ""}|${tbdPage}`;
-  let items: TorrentItem[] | undefined;
-  const cached = cache.get(cacheKey);
+  // Fetch only the upstream pages that contain the requested window.
+  const firstPage = Math.floor(offset / PAGE_SIZE) + 1;
+  const lastPage = Math.ceil((offset + limit) / PAGE_SIZE);
+  const cacheKey = `items|${query}|${cats ?? ""}|${firstPage}-${lastPage}`;
+
+  type StoredItem = Omit<TorrentItem, "publishDate"> & {
+    publishDate: string | number;
+  };
+  const revive = (raw: string): TorrentItem[] =>
+    (JSON.parse(raw) as StoredItem[]).map((item) => ({
+      ...item,
+      publishDate: new Date(item.publishDate),
+    }));
+
+  let combined: TorrentItem[] | undefined;
+  let stale: TorrentItem[] | undefined;
+  const cached = cache.entry(cacheKey);
+  const staleAge = cached?.ageSeconds ?? 0;
   if (cached) {
     try {
-      // JSON round-trips Date objects into strings — revive them before use.
-      const parsed = JSON.parse(cached) as Array<Omit<TorrentItem, "publishDate"> & { publishDate: string | number }>;
-      items = parsed.map((item) => ({
-        ...item,
-        publishDate: new Date(item.publishDate),
-      }));
-      metrics.cacheHit();
+      combined = revive(cached.value);
+      if (cached.fresh) metrics.cacheHit();
+      else {
+        stale = combined;
+        combined = undefined;
+      }
     } catch {
-      items = undefined;
+      // Corrupt entry — ignore and refetch.
     }
   }
 
-  if (!items) {
+  if (!combined) {
     metrics.cacheMiss();
-    items = await singleFlight(cacheKey, async () => {
-      const groups = torznabCatsToGroups(cats);
-      const useSearch = query || groups.length > 0;
-      const html = useSearch
-        ? await searchTorrents(query, groups, tbdPage)
-        : await browseTorrents(tbdPage);
-
-      const seen = new Set<string>();
-      return (
-        useSearch ? parseSearchResults(html) : parseBrowseResults(html)
-      )
-        .filter((item) => {
-          if (seen.has(item.id)) return false;
-          seen.add(item.id);
-          return true;
-        })
-        .slice(0, 100);
-    });
-    cache.set(cacheKey, JSON.stringify(items));
+    try {
+      combined = await singleFlight(cacheKey, async () => {
+        const groups = torznabCatsToGroups(cats);
+        const useSearch = Boolean(query) || groups.length > 0;
+        const seen = new Set<string>();
+        const collected: TorrentItem[] = [];
+        for (let page = firstPage; page <= lastPage; page++) {
+          const html = useSearch
+            ? await searchTorrents(query, groups, page)
+            : await browseTorrents(page);
+          const parsed = useSearch
+            ? parseSearchResults(html)
+            : parseBrowseResults(html);
+          for (const item of parsed) {
+            if (seen.has(item.id)) continue;
+            seen.add(item.id);
+            collected.push(item);
+          }
+        }
+        return collected;
+      });
+      cache.set(cacheKey, JSON.stringify(combined));
+    } catch (err) {
+      // Serve stale results on upstream failure rather than failing the request.
+      if (!stale) throw err;
+      metrics.cacheStaleHit(staleAge);
+      logger.warn("search", `Using stale cache after upstream failure: ${safeError(err)}`);
+      combined = stale;
+    }
   }
 
+  const start = offset % PAGE_SIZE;
+  const items = sortItems(combined.slice(start, start + limit), sort);
   metrics.search();
   return { items, proxyBase };
 }
@@ -237,7 +310,28 @@ function createApp(deps?: AppDeps): Hono {
   });
 
   // ---------------------------------------------------------------- Health
+  // Liveness: the process is up. Readiness: authentication and core features
+  // are usable — compose uses this so a broken session is visible to orchestrators.
   app.get("/health", (c) => c.json({ status: "ok" }));
+  app.get("/ready", (c) => {
+    const snapshot = runtimeStatus.snapshot();
+    const failing = Object.values(snapshot.features).filter(
+      (f) => f.status === "failing",
+    );
+    const ready =
+      (snapshot.sessionState === "authenticated" ||
+        snapshot.sessionState === "verifying") &&
+      failing.length === 0;
+    return c.json(
+      {
+        status: ready ? "ready" : "not_ready",
+        sessionState: snapshot.sessionState,
+        failing: failing.map((f) => f.id),
+        lastError: snapshot.lastError,
+      },
+      ready ? 200 : 503,
+    );
+  });
 
   // ------------------------------------------------------------ Dashboard UI
   app.get("/", () => serveUiFile("index.html", "text/html; charset=utf-8"));
@@ -260,12 +354,18 @@ function createApp(deps?: AppDeps): Hono {
     c.json({ ...metrics.snapshot(), status: runtimeStatus.snapshot() }),
   );
 
+  app.get("/metrics/prom", requireDashboardAuth, (c) =>
+    c.text(renderPrometheus(), 200, {
+      "Content-Type": "text/plain; version=0.0.4; charset=utf-8",
+    }),
+  );
+
   app.post("/test", requireDashboardAuth, async (c) => {
     try {
       await runAllFeatureChecks();
       return c.json({ ok: true, features: runtimeStatus.snapshot().features });
     } catch (err) {
-      return c.json({ ok: false, error: String(err) }, 500);
+      return c.json({ ok: false, error: safeError(err) }, 500);
     }
   });
 
@@ -307,6 +407,10 @@ function createApp(deps?: AppDeps): Hono {
   });
 
   app.get("/reseed-download", requireDashboardAuth, async (c) => {
+    if (!rateLimit(getClientIp(c))) {
+      metrics.rateLimited();
+      return c.text("Rate limit exceeded", 429);
+    }
     const id = c.req.query("id");
     if (!id || !/^\d+$/.test(id)) {
       return c.text("Invalid or missing id", 400);
@@ -338,9 +442,10 @@ function createApp(deps?: AppDeps): Hono {
           XML_CT,
         );
       } catch (err) {
-        logger.error("api", `Search failed: ${String(err)}`);
-        runtimeStatus.record("error", `[/api] Error: ${String(err)}`);
-        return c.text(buildErrorXml(100, String(err)), 500, XML_CT);
+        const message = safeError(err);
+        logger.error("api", `Search failed: ${message}`);
+        runtimeStatus.record("error", `[/api] Error: ${message}`);
+        return c.text(buildErrorXml(100, "Search failed"), 500, XML_CT);
       }
     }
 
@@ -406,16 +511,62 @@ function createApp(deps?: AppDeps): Hono {
       await runAllFeatureChecks();
       return c.json({ ok: true, features: runtimeStatus.snapshot().features });
     } catch (err) {
-      return c.json({ ok: false, error: String(err) }, 500);
+      return c.json({ ok: false, error: safeError(err) }, 500);
     }
   });
 
   ui.get("/download", async (c) => {
+    if (!rateLimit(getClientIp(c))) {
+      metrics.rateLimited();
+      return c.json({ error: "Rate limit exceeded" }, 429);
+    }
     const id = c.req.query("id");
     if (!id || !/^\d+$/.test(id)) {
       return c.json({ error: "Invalid or missing id" }, 400);
     }
     return torrentDownloadResponse(id, getDownloader());
+  });
+
+  ui.get("/magnet", async (c) => {
+    if (!rateLimit(getClientIp(c))) {
+      metrics.rateLimited();
+      return c.json({ error: "Rate limit exceeded" }, 429);
+    }
+    const id = c.req.query("id");
+    if (!id || !/^\d+$/.test(id)) {
+      return c.json({ error: "Invalid or missing id" }, 400);
+    }
+    try {
+      const upstream = await getDownloader()(id);
+      const bytes = new Uint8Array(await upstream.arrayBuffer());
+      return c.json({ magnet: magnetFromTorrent(bytes) });
+    } catch (err) {
+      return c.json({ error: safeError(err) }, 502);
+    }
+  });
+
+  // Watched searches: notify the operator when results change.
+  ui.get("/watch-rules", (c) => c.json({ rules: watchRules.list() }));
+  ui.post("/watch-rules", async (c) => {
+    const body = await c.req.json<{
+      query?: string;
+      category?: string;
+      sort?: string;
+    }>();
+    const query = body.query?.trim();
+    if (!query) return c.json({ error: "query is required" }, 400);
+    const rule = watchRules.add(
+      query.slice(0, 200),
+      typeof body.category === "string" ? body.category.slice(0, 20) : "",
+      typeof body.sort === "string" ? body.sort.slice(0, 20) : "added",
+    );
+    return c.json({ rule }, 201);
+  });
+  ui.delete("/watch-rules", async (c) => {
+    const idRaw = c.req.query("id") ?? (await c.req.json<{ id?: number }>()).id;
+    const id = Number(idRaw);
+    if (!Number.isInteger(id)) return c.json({ error: "Invalid id" }, 400);
+    return c.json({ removed: watchRules.remove(id) });
   });
 
   ui.get("/search", async (c) => {
@@ -424,6 +575,16 @@ function createApp(deps?: AppDeps): Hono {
       return c.json({ error: "Rate limit exceeded" }, 429);
     }
     const { items } = await runSearch(c);
+    try {
+      evaluateWatchRules(
+        watchRules,
+        c.req.query("q") ?? "",
+        c.req.query("cat") ?? "",
+        items,
+      );
+    } catch (err) {
+      logger.warn("watch", `Rule evaluation failed: ${safeError(err)}`);
+    }
     return c.json({
       items: items.map((item) => ({
         ...item,
@@ -442,17 +603,60 @@ const app = createApp();
 
 logger.info("startup", `${APP_VERSION} starting on port ${config.port}`);
 
+let reseedFirstTimer: Timer | null = null;
+let reseedIntervalTimer: Timer | null = null;
+
 function startPeriodicReseedSync(intervalHours: number): void {
   const ms = Math.max(1, intervalHours) * 60 * 60 * 1000;
   // First sync 30s after startup — lets the session warm up first
-  setTimeout(() => reseedSynchronizer.start(), 30_000);
-  setInterval(() => reseedSynchronizer.start(), ms);
+  reseedFirstTimer = setTimeout(() => reseedSynchronizer.start(), 30_000);
+  reseedIntervalTimer = setInterval(() => reseedSynchronizer.start(), ms);
+}
+
+let shuttingDown = false;
+/** Release the browser profile lock and close databases on SIGTERM/SIGINT. */
+export async function shutdown(): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  logger.info("shutdown", "Stopping background work and closing resources");
+  if (reseedFirstTimer) clearTimeout(reseedFirstTimer);
+  if (reseedIntervalTimer) clearInterval(reseedIntervalTimer);
+  stopPeriodicHealthChecks();
+  await closeSessionContext();
+  try {
+    reseedStore.close();
+  } catch (err) {
+    logger.warn("shutdown", `Store close failed: ${safeError(err)}`);
+  }
+  try {
+    watchRules.close();
+  } catch (err) {
+    logger.warn("shutdown", `Watch-rules close failed: ${safeError(err)}`);
+  }
+  try {
+    cache.close();
+  } catch (err) {
+    logger.warn("shutdown", `Cache close failed: ${safeError(err)}`);
+  }
 }
 
 if (process.env.NODE_ENV !== "test") {
   startPeriodicHealthChecks(config.healthCheckIntervalMinutes);
   startPeriodicReseedSync(config.reseedSyncIntervalHours);
   reseedSynchronizer.startPolling(300_000);
+  const handleSignal = (signal: string) => {
+    void shutdown()
+      .then(() => {
+        logger.info("shutdown", `${signal} handled; exiting`);
+        process.exit(0);
+      })
+      .catch((err) => {
+        logger.error("shutdown", `Cleanup failed: ${safeError(err)}`);
+        process.exit(1);
+      });
+  };
+  process.on("SIGTERM", () => handleSignal("SIGTERM"));
+  process.on("SIGINT", () => handleSignal("SIGINT"));
 }
 
 export {

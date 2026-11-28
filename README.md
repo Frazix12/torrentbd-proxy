@@ -22,6 +22,8 @@ Edit `.env` and fill in your credentials:
 | `TBD_PASSWORD` | TorrentBD password |
 | `TBD_TOTP_SECRET` | Base32 TOTP secret (from 2FA setup) |
 | `PROXY_API_KEY` | Any secret string — used to authenticate Prowlarr |
+| `CLOAKBROWSER_LICENSE_KEY` | **Required.** Free key from <https://cloakbrowser.dev/free>; the free tier allows exactly one concurrent browser session |
+| `TZ` | **Required** in compose. Set to `Asia/Dhaka` so the browser's JS timezone matches the visitor IP and Cloudflare clears |
 
 Optional tuning (defaults shown):
 
@@ -60,7 +62,7 @@ The dashboard is a dependency-free SPA served directly by the proxy at `/` (asse
 | **Activity** | Full event log with level filtering |
 | **Settings** | Connection details, dashboard-key management and a "Test connection" action |
 
-Set `DASHBOARD_API_KEY` in `.env` and rebuild to require a login key for every dashboard and admin route — the UI shows a login screen on first load, stores the key in your browser's `localStorage` and sends it as `X-Dashboard-Key`. A compact **Log out** button appears in the sidebar footer only when authentication is enabled; clicking it clears the stored key. Leave `DASHBOARD_API_KEY` blank for the current open-LAN behaviour (no login screen, no logout button).
+Set `DASHBOARD_API_KEY` in `.env` and rebuild to require a login key for every dashboard and admin route — the UI shows a login screen on first load, stores the key in your browser's `localStorage` and sends it as `X-Dashboard-Key`. A compact **Log out** button appears in the sidebar footer only when authentication is enabled; clicking it clears the stored key. Leave `DASHBOARD_API_KEY` blank for the current open-LAN behaviour (no login screen, no logout button). **Recommended:** set a key *and* bind the compose port to localhost (`127.0.0.1:6950:6950`) whenever the proxy is reachable beyond your own machine.
 
 Additional hardening options:
 
@@ -98,7 +100,9 @@ The Torznab API key may now be sent as an `X-Api-Key` header instead of `?apikey
 | `GET /ui/styles.css`, `/ui/app.js` | dashboard key¹ | UI static assets |
 | `GET /status` | dashboard key¹ | Runtime status JSON |
 | `GET /metrics` | dashboard key¹ | Request/cache/session counters |
-| `GET /health` | none | Docker health check |
+| `GET /health` | none | Docker health check (liveness) |
+| `GET /ready` | none | Readiness probe — reports whether the proxy is ready to serve requests |
+| `GET /metrics/prom` | dashboard key¹ | Prometheus exposition-format scrape endpoint |
 | `POST /test` | dashboard key¹ | Run feature health checks on demand |
 | `GET /reseed` | dashboard key¹ | Legacy reseed requests dashboard |
 | `GET /reseed-data` | dashboard key¹ | Active reseed snapshot JSON |
@@ -112,6 +116,16 @@ The Torznab API key may now be sent as an `X-Api-Key` header instead of `?apikey
 
 ¹ Only when `DASHBOARD_API_KEY` is set; otherwise open on the LAN.
 ² `X-Api-Key: <key>` header is preferred; `?apikey=` still works.
+
+---
+
+## Reliability
+
+- Search cache serves stale entries when an upstream refresh fails (stale-if-error), so a transient TorrentBD outage does not blank out results.
+- SIGTERM/SIGINT trigger a graceful shutdown; in-flight work is drained before the process exits.
+- Reseed sync refuses to replace a populated snapshot when upstream returns a recognized empty page, and 30-day history pruning uses ISO timestamps.
+- Torznab XML escapes titles/GUIDs and URL-encodes the apikey in download links.
+- Parser handles thousands-separated sizes (e.g. `1,024 MB`) and explicit `YYYY-MM-DD hh:mm AM/PM` dates; category mappings for Documentaries (`5002`), 4K (`5070`) and Other (`8000`) are corrected.
 
 ---
 
@@ -171,7 +185,9 @@ docker compose restart        # restart (keeps session and cache)
 docker compose down           # stop (keeps volume)
 ```
 
-> **Cloudflare / Turnstile challenges:** the default setup uses the bundled CloakBrowser 0.5.x browser, which works without a license key but ships an older Chromium build. The login flow now detects and clicks the Turnstile checkbox, verifies success via the `cf-turnstile-response` token, and reloads a stuck challenge automatically. If challenges still block login, grab a **free** key from <https://cloakbrowser.dev/free>, add `CLOAKBROWSER_LICENSE_KEY=...` to `.env`, and rebuild (`docker compose up -d --build`). With a key, CloakBrowser downloads the newest Chromium build that auto-solves Turnstile non-interactively and needs no manual clicking. Without a key, stay on the 0.5.x image/tag — newer CloakBrowser releases require a license even on the free tier and will fail to start in Docker without one.
+> **Cloudflare / browser timezone:** `docker-compose.yml` sets `TZ=Asia/Dhaka` explicitly. Cloudflare compares the browser's JavaScript timezone with the visitor's IP geolocation; a UTC browser behind a Dhaka IP makes the session look automated and the interstitial never clears. Mounting `/etc/localtime` is not enough — Bun/Node still resolve `Intl` to the symlink target, so the app and browser both need `TZ`.
+>
+> **CloakBrowser license:** CloakBrowser 0.7.3 requires `CLOAKBROWSER_LICENSE_KEY` on every launch — there is no bundled-browser fallback, and the app fails fast when the key is missing. Get a free key from <https://cloakbrowser.dev/free>. The free tier allows exactly **one concurrent browser session**, so avoid overlapping logins/syncs across multiple instances. Add the key to `.env` and rebuild with `docker compose up -d --build`.
 
 ---
 

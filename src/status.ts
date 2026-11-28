@@ -1,5 +1,7 @@
 // src/status.ts
-// Bounded in-memory runtime status and event buffer for the LAN dashboard.
+// Bounded in-memory runtime status and event buffer for the dashboard.
+
+import { safeError } from "./logger";
 
 export type StatusLevel = "info" | "error" | "warn";
 export type FeatureState = "operational" | "degraded" | "failing" | "pending";
@@ -80,10 +82,15 @@ export function createRuntimeStatus(maxEvents = 50) {
   return {
     setSessionState(state: string) {
       sessionState = state;
+      if (state === "authenticated") lastError = null;
     },
     markLogin() {
       sessionState = "authenticated";
       lastLoginAt = new Date().toISOString();
+      lastError = null;
+    },
+    clearError() {
+      lastError = null;
     },
     setFeatureStatus(id: string, update: Partial<FeatureStatus>) {
       if (!features[id]) {
@@ -98,13 +105,14 @@ export function createRuntimeStatus(maxEvents = 50) {
       features[id] = { ...features[id], ...update };
     },
     record(level: StatusLevel, message: string) {
+      const safeMessage = safeError(message);
       if (level === "error") {
-        lastError = message;
+        lastError = safeMessage;
       }
       events.push({
         timestamp: new Date().toISOString(),
         level,
-        message,
+        message: safeMessage,
       });
       if (events.length > maxEvents) {
         events.shift();

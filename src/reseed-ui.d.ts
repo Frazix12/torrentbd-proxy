@@ -55,3 +55,9 @@ export function paginateRequests<T>(
   page?: number,
   pageSize?: number | string,
 ): ReseedPaginationResult<T>;
+
+/**
+ * Returns an http(s)-only URL safe to assign to a link's href, or null when
+ * the value is missing or uses a disallowed protocol (javascript:, data:, ...).
+ */
+export function safeUrl(value: string | null | undefined): string | null;

@@ -3,20 +3,34 @@
 // Handles Cloudflare bypass, reCAPTCHA v3, and TOTP 2FA.
 
 import { launchPersistentContext } from "cloakbrowser";
-import type { Page } from "playwright-core";
+import type { BrowserContext, Page } from "playwright-core";
 import { TOTP } from "otpauth";
 import { config } from "./config";
 import { runtimeStatus } from "./status";
 import { notify } from "./notify";
 import { metrics } from "./metrics";
-import { logger } from "./logger";
+import { logger, safeError } from "./logger";
+
+interface SessionCookie {
+  name: string;
+  value: string;
+  expires?: number;
+  domain?: string;
+  path?: string;
+}
 
 interface Session {
-  cookies: Array<{ name: string; value: string; expires?: number }>;
+  cookies: SessionCookie[];
   userAgent: string;
 }
 
 const CLOAK_FINGERPRINT = "12345";
+const TOTP_PERIOD_SECONDS = 30;
+const TOTP_HEADROOM_SECONDS = 5;
+const LOGIN_COOLDOWN_MS = Math.max(
+  5_000,
+  Number(process.env.LOGIN_FAILURE_COOLDOWN_MS) || 30_000,
+);
 
 // TorrentBD's real auth cookie is `ts_argon`. `user`/`x_auth` are kept for
 // compatibility with older site versions and profiles.
@@ -25,6 +39,26 @@ export const SESSION_COOKIE_NAMES = ["ts_argon", "user", "x_auth"] as const;
 let session: Session | null = null;
 let forceLogin = false;
 let sessionSyncInProgress: Promise<void> | null = null;
+let loginCooldownUntil = 0;
+let generation = 0;
+let profileUnusable = false;
+let activeContext: BrowserContext | null = null;
+
+function tbdHost(): string {
+  try {
+    return new URL(config.tbdBaseUrl).hostname.toLowerCase().replace(/^www\./, "");
+  } catch {
+    return "torrentbd.net";
+  }
+}
+
+/** Only forward cookies belonging to the TorrentBD origin, never third-party ones. */
+function isTbdCookie(cookie: SessionCookie): boolean {
+  if (!cookie.domain) return true;
+  const domain = cookie.domain.toLowerCase().replace(/^\./, "");
+  const host = tbdHost();
+  return domain === host || domain.endsWith(`.${host}`);
+}
 
 export function hasSessionCookie(
   cookies: Array<{ name: string; value: string }>,
@@ -59,15 +93,31 @@ function generateTotp(): string {
     secret: config.tbdTotpSecret,
     algorithm: "SHA1",
     digits: 6,
-    period: 30,
+    period: TOTP_PERIOD_SECONDS,
   });
   return totp.generate();
 }
 
-function cookiesToHeader(
-  cookies: Array<{ name: string; value: string }>,
-): string {
-  return cookies.map((c) => `${c.name}=${c.value}`).join("; ");
+/** Avoid a code that expires while the AJAX round trip is still in flight. */
+async function generateFreshTotp(): Promise<string> {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const remaining = TOTP_PERIOD_SECONDS - (nowSec % TOTP_PERIOD_SECONDS);
+  if (remaining < TOTP_HEADROOM_SECONDS) {
+    await new Promise((resolve) => setTimeout(resolve, (remaining + 1) * 1000));
+  }
+  return generateTotp();
+}
+
+export function cookiesToHeader(cookies: SessionCookie[]): string {
+  return cookies
+    .filter(isTbdCookie)
+    .map((c) => `${c.name}=${c.value}`)
+    .join("; ");
+}
+
+/** Scope all reads to the TorrentBD origin so third-party cookies stay in the profile. */
+function getTbdCookies(context: BrowserContext): Promise<SessionCookie[]> {
+  return context.cookies([config.tbdBaseUrl]) as Promise<SessionCookie[]>;
 }
 
 /**
@@ -88,25 +138,56 @@ async function waitUntilResolved(
   return isTargetResolved();
 }
 
+/** Submit TOTP once, waiting for either the home redirect or an error message. */
+async function submitTotp(page: Page, code: string): Promise<string | null> {
+  await page.fill("#otp", code);
+  await page.click("#submit-btn");
+  await page
+    .waitForFunction(
+      () =>
+        window.location.pathname === "/" ||
+        !!document.getElementById("error-message")?.innerText?.trim(),
+      null,
+      { timeout: 20000 },
+    )
+    .catch(() => {});
+  if (!page.url().includes("account-login.php")) return null;
+  const error = await page
+    .locator("#error-message")
+    .textContent({ timeout: 1000 })
+    .catch(() => null);
+  return error?.trim() || null;
+}
+
 async function syncSession(): Promise<void> {
+  if (profileUnusable) {
+    throw new Error(
+      "[session] The persistent profile is locked by an unclean browser shutdown. " +
+        "Delete the CLOAK_PROFILE_DIR volume or restart the container.",
+    );
+  }
   runtimeStatus.setSessionState("checking");
   runtimeStatus.record("info", "Opening CloakBrowser persistent profile...");
   const isHeadless = process.env.HEADLESS === "true" || !process.env.DISPLAY;
   const context = await launchPersistentContext({
     userDataDir: config.cloakProfileDir,
     headless: isHeadless,
+    timezone: config.browserTimeZone,
+    licenseKey: config.cloakLicenseKey || undefined,
     args: [
       "--no-sandbox",
       `--fingerprint=${CLOAK_FINGERPRINT}`,
       "--fingerprint-platform=windows",
     ],
   });
+  activeContext = context;
 
+  let closeTimer: ReturnType<typeof setTimeout> | undefined;
   try {
     const page = context.pages()[0] || (await context.newPage());
     const userAgent = await page.evaluate(() => navigator.userAgent);
 
-    const storedCookies = await context.cookies([config.tbdBaseUrl]);
+    const storedCookies = await getTbdCookies(context);
     if (!forceLogin && shouldReuseStoredCookies(storedCookies, forceLogin)) {
       runtimeStatus.record(
         "info",
@@ -143,8 +224,7 @@ async function syncSession(): Promise<void> {
             "info",
             "Stored session cookies verified successfully.",
           );
-          const freshCookies = await context.cookies();
-          session = { cookies: freshCookies, userAgent };
+          session = { cookies: await getTbdCookies(context), userAgent };
           runtimeStatus.setSessionState("authenticated");
           return;
         }
@@ -155,7 +235,7 @@ async function syncSession(): Promise<void> {
       } catch (err) {
         runtimeStatus.record(
           "warn",
-          `Stored session check failed (${err}); re-authenticating...`,
+          `Stored session check failed (${safeError(err)}); re-authenticating...`,
         );
       }
     }
@@ -209,7 +289,6 @@ async function syncSession(): Promise<void> {
     );
 
     // Phase 1: fill credentials and submit
-    console.log("[session] Submitting credentials (Phase 1)...");
     runtimeStatus.record("info", "Submitting credentials (Phase 1)...");
     await page.fill("#username", config.tbdUsername);
     await page.fill("#password", config.tbdPassword);
@@ -232,38 +311,24 @@ async function syncSession(): Promise<void> {
       throw new Error(`[session] Phase 1 failed: ${errorText.trim()}`);
     }
 
-    // Phase 2: submit TOTP
-    console.log("[session] Submitting TOTP (Phase 2)...");
+    // Phase 2: submit TOTP, retrying once in the next period if it was rejected.
     runtimeStatus.record("info", "Submitting TOTP (Phase 2)...");
-    const otpCode = generateTotp();
-    await page.fill("#otp", otpCode);
-    await page.click("#submit-btn");
-
-    // Wait for redirect to home or error message
-    await page
-      .waitForFunction(
-        () => {
-          return (
-            window.location.pathname === "/" ||
-            !!document.getElementById("error-message")?.innerText?.trim()
-          );
-        },
-        null,
-        { timeout: 20000 },
-      )
-      .catch(() => {});
-
-    if (page.url().includes("account-login.php")) {
-      const phase2Error = await page
-        .locator("#error-message")
-        .textContent({ timeout: 1000 })
-        .catch(() => null);
-      if (phase2Error?.trim()) {
-        throw new Error(`[session] Phase 2 failed: ${phase2Error.trim()}`);
+    let phase2Error: string | null = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      phase2Error = await submitTotp(page, await generateFreshTotp());
+      if (!phase2Error) break;
+      if (attempt === 0) {
+        const nowSec = Math.floor(Date.now() / 1000);
+        const untilNext = TOTP_PERIOD_SECONDS - (nowSec % TOTP_PERIOD_SECONDS);
+        runtimeStatus.record("warn", "TOTP rejected; retrying in the next period.");
+        await new Promise((resolve) => setTimeout(resolve, (untilNext + 1) * 1000));
       }
     }
+    if (phase2Error) {
+      throw new Error(`[session] Phase 2 failed: ${phase2Error}`);
+    }
 
-    const cookies = await context.cookies();
+    const cookies = await getTbdCookies(context);
     if (!hasSessionCookie(cookies)) {
       throw new Error(
         "[session] Login failed — session cookies not found after Phase 2.",
@@ -278,20 +343,67 @@ async function syncSession(): Promise<void> {
     runtimeStatus.record("info", "Session established and profile persisted.");
   } catch (err) {
     runtimeStatus.setSessionState("error");
-    runtimeStatus.record("error", `[session] Error: ${err}`);
+    runtimeStatus.record("error", `[session] Error: ${safeError(err)}`);
     throw err;
   } finally {
+    // A timed-out close can leave Chromium running and holding the profile lock.
+    // Mark the profile unusable so the next attempt fails loudly instead of
+    // silently launching into a locked profile.
     try {
       await Promise.race([
         context.close(),
-        new Promise((_, reject) =>
-          setTimeout(() => reject(new Error("context.close() timeout")), 10000),
-        ),
+        new Promise<void>((_, reject) => {
+          closeTimer = setTimeout(
+            () => reject(new Error("context.close() timeout")),
+            10000,
+          );
+        }),
       ]);
     } catch (closeErr) {
-      console.warn("[session] Failed to close context cleanly:", closeErr);
+      profileUnusable = true;
+      logger.error("session", `Could not close browser cleanly: ${safeError(closeErr)}`);
+      runtimeStatus.record(
+        "error",
+        "Browser profile may be locked; restart required before another login.",
+      );
+    } finally {
+      if (closeTimer) clearTimeout(closeTimer);
+      activeContext = null;
     }
   }
+}
+
+/** Shared single-flight login with a short cooldown after failures. */
+async function ensureSession(): Promise<void> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (session) return;
+    const cooldownMs = loginCooldownUntil - Date.now();
+    if (cooldownMs > 0) {
+      throw new Error(
+        `[session] Login cooldown active for another ${Math.ceil(cooldownMs / 1000)}s after a failed attempt`,
+      );
+    }
+    const myGeneration = generation;
+    if (!sessionSyncInProgress) {
+      sessionSyncInProgress = syncSession()
+        .then(() => {
+          if (myGeneration === generation) loginCooldownUntil = 0;
+        })
+        .catch((err) => {
+          if (myGeneration === generation) {
+            loginCooldownUntil = Date.now() + LOGIN_COOLDOWN_MS;
+          }
+          throw err;
+        })
+        .finally(() => {
+          sessionSyncInProgress = null;
+        });
+    }
+    await sessionSyncInProgress;
+    if (session) return;
+    if (myGeneration === generation) break;
+  }
+  throw new Error("[session] Failed to establish session");
 }
 
 export async function getSessionHeaders(): Promise<Record<string, string>> {
@@ -306,9 +418,6 @@ export async function getSessionHeaders(): Promise<Record<string, string>> {
         c.expires - nowSec < 300,
     );
     if (expiringSoon) {
-      console.log(
-        "[session] Auth cookie expiring soon — proactively re-authenticating.",
-      );
       runtimeStatus.record(
         "warn",
         "Auth cookie expiring soon — proactively re-authenticating.",
@@ -317,14 +426,7 @@ export async function getSessionHeaders(): Promise<Record<string, string>> {
     }
   }
 
-  if (!session) {
-    if (!sessionSyncInProgress) {
-      sessionSyncInProgress = syncSession().finally(() => {
-        sessionSyncInProgress = null;
-      });
-    }
-    await sessionSyncInProgress;
-  }
+  await ensureSession();
   if (!session) {
     throw new Error("[session] Failed to establish session");
   }
@@ -335,7 +437,7 @@ export async function getSessionHeaders(): Promise<Record<string, string>> {
 }
 
 export function invalidateSession(): void {
-  console.log("[session] Session invalidated — will re-login on next request.");
+  generation += 1;
   runtimeStatus.record(
     "warn",
     "Session invalidated — will re-login on next request.",
@@ -343,4 +445,22 @@ export function invalidateSession(): void {
   notify("[TorrentBD] Session expired — re-login triggered");
   session = null;
   forceLogin = true;
+}
+
+/** Close the browser on graceful shutdown so the profile lock is released. */
+export async function closeSessionContext(): Promise<void> {
+  session = null;
+  const current = activeContext;
+  activeContext = null;
+  if (!current) return;
+  try {
+    await Promise.race([
+      current.close(),
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error("browser close timeout")), 5000),
+      ),
+    ]);
+  } catch (err) {
+    logger.warn("session", `Browser close failed: ${safeError(err)}`);
+  }
 }

@@ -15,8 +15,10 @@ const LEVEL_ORDER: Record<LogLevel, number> = {
 
 const SECRET_PATTERNS: Array<[RegExp, string]> = [
   [/([?&](?:apikey|api_key|key)=)[^&\s"']+/gi, "$1<redacted>"],
+  [/(x-api-key:\s*)[^\s]+/gi, "$1<redacted>"],
   [/(x-dashboard-key:\s*)[^\s]+/gi, "$1<redacted>"],
   [/(authorization:\s*bearer\s+)[^\s]+/gi, "$1<redacted>"],
+  [/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer <redacted>"],
   [/(password=)[^&\s"']+/gi, "$1<redacted>"],
 ];
 
@@ -27,6 +29,12 @@ export function redact(input: string): string {
     out = out.replace(pattern, replacement);
   }
   return out;
+}
+
+/** Convert an unknown error into a short, redacted, log/API-safe message. */
+export function safeError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  return redact(raw).slice(0, 500) || "Unknown error";
 }
 
 function currentLevel(): number {

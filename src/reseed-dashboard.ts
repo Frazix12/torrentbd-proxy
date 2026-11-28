@@ -534,6 +534,23 @@ export function renderReseedDashboard(): string {
     </details>
   </div>
 
+  <script>
+    // Keep the legacy reseed page usable when a dashboard key is configured.
+    // The module below performs plain fetch() calls; this patches them so each
+    // request carries X-Dashboard-Key from local storage.
+    (function installAuthenticatedFetch() {
+      try {
+        var nativeFetch = window.fetch.bind(window);
+        window.fetch = function (input, init) {
+          var key = localStorage.getItem("dashboardKey") || "";
+          if (!key) return nativeFetch(input, init);
+          var headers = new Headers((init && init.headers) || (input && input.headers) || undefined);
+          headers.set("X-Dashboard-Key", key);
+          return nativeFetch(input, Object.assign({}, init || {}, { headers: headers }));
+        };
+      } catch (e) { /* storage unavailable */ }
+    })();
+  </script>
   <script type="module" src="/reseed-ui.js"></script>
 </body>
 </html>`;

@@ -45,7 +45,7 @@
   var currentRoute = 'dashboard';
   var routerStarted = false;
   var pageRefresh = null;
-  var pageTimer = null;
+  var pageTimers = [];
 
   /* ---------- Small helpers ---------- */
   function getKey() { try { return localStorage.getItem(KEY_STORAGE) || ''; } catch (e) { return ''; } }
@@ -245,7 +245,7 @@
             '<button class="icon-btn menu-toggle" type="button" id="menuToggle" aria-label="Toggle menu">' + svgMarkup('menu') + '</button>' +
             '<div class="page-title" id="pageTitle">Dashboard</div>' +
             '<div class="topbar-actions">' +
-              '<span class="global-badge" id="globalBadge"><span class="badge-dot"></span><span id="globalBadgeText">Checking…</span></span>' +
+              '<span class="global-badge" id="globalBadge" role="status" aria-live="polite"><span class="badge-dot" aria-hidden="true"></span><span id="globalBadgeText">Checking…</span></span>' +
               '<button class="icon-btn" type="button" id="refreshBtn" title="Refresh current page" aria-label="Refresh">' + svgMarkup('refresh') + '</button>' +
             '</div>' +
           '</header>' +
@@ -296,25 +296,58 @@
     });
   }
 
-  function computeHealth(features) {
-    var list = Object.values(features || {});
+  var HEALTH_STALE_MS = 45 * 60 * 1000; // feature checks run every 30 minutes
+
+  function computeHealth(snapshot) {
+    var snap = snapshot && typeof snapshot === 'object' ? snapshot : {};
+    // Accept the /api/ui/status snapshot, or a bare feature map for resilience.
+    var features = snap.features && typeof snap.features === 'object'
+      ? snap.features
+      : (snap.sessionState == null ? snap : {});
+    var list = Object.values(features);
+
+    // Without a valid upstream session nothing else can be reported as healthy.
+    if (snap.sessionState && snap.sessionState !== 'authenticated') {
+      return { label: 'Session issue', tone: 'yellow' };
+    }
     if (!list.length) return { label: 'Unknown', tone: 'muted' };
-    if (list.some(function (f) { return f.status === 'failing'; })) return { label: 'Failing', tone: 'red' };
+    if (list.some(function (f) { return f && f.status === 'failing'; })) return { label: 'Failing', tone: 'red' };
+
+    var now = Date.now();
+    var times = [];
+    list.forEach(function (f) {
+      if (f && f.lastCheckedAt) {
+        var t = new Date(f.lastCheckedAt).getTime();
+        if (!isNaN(t)) times.push(t);
+      }
+    });
+    if (!times.length) return { label: 'Starting', tone: 'yellow' };
+    if (now - Math.max.apply(null, times) > HEALTH_STALE_MS) return { label: 'Stale', tone: 'yellow' };
+
     if (list.some(function (f) { return f.status === 'degraded'; })) return { label: 'Degraded', tone: 'yellow' };
     if (list.some(function (f) { return f.status === 'pending'; })) return { label: 'Starting', tone: 'yellow' };
     return { label: 'Operational', tone: 'green' };
   }
-  function setHealth(features) {
-    var h = computeHealth(features);
+  function setHealth(snapshot) {
+    var h = computeHealth(snapshot);
     var badge = document.getElementById('globalBadge');
     if (!badge) return;
     badge.className = 'global-badge ' + h.tone;
     document.getElementById('globalBadgeText').textContent = h.label;
+    badge.setAttribute('title', 'Proxy health: ' + h.label);
+  }
+  function fetchHealth() {
+    return api('/api/ui/status').then(function (data) {
+      setHealth(data || {});
+      return data;
+    }).catch(function () { return null; });
   }
 
   /* ---------- Router ---------- */
+  function addPageTimer(id) { pageTimers.push(id); return id; }
   function clearPageTimers() {
-    if (pageTimer) { clearInterval(pageTimer); pageTimer = null; }
+    pageTimers.forEach(function (id) { clearInterval(id); clearTimeout(id); });
+    pageTimers = [];
   }
   function route() {
     clearPageTimers();
@@ -339,7 +372,8 @@
     if (routerStarted) { route(); return; }
     routerStarted = true;
     window.addEventListener('hashchange', route);
-    if (ROUTES.indexOf((location.hash || '').replace(/^#\/?/, '')) === -1) {
+    var initialRoute = (location.hash || '').replace(/^#\/?/, '').split(/[?#]/)[0];
+    if (ROUTES.indexOf(initialRoute) === -1) {
       history.replaceState(null, '', '#/dashboard');
     }
     route();
@@ -434,7 +468,7 @@
         renderStatCards(stats, status, metrics);
         renderFeatureTable(featureBody, status.features || {});
         renderEventList(eventBody, status.events || [], 8);
-        setHealth(status.features || {});
+        setHealth(status);
       }).catch(function () { /* api() already toasted */ })
         .then(function () { busy = false; });
     }
@@ -453,7 +487,7 @@
 
     pageRefresh = function () { load(false); };
     load(false);
-    pageTimer = setInterval(function () { if (currentRoute === 'dashboard') load(true); }, 30000);
+    addPageTimer(setInterval(function () { if (currentRoute === 'dashboard') load(true); }, 30000));
   }
 
   function renderStatCards(host, status, metrics) {
@@ -513,14 +547,49 @@
   }
 
   /* ---------- Page: Search ---------- */
+  var SEARCH_SORTS = ['default', 'seeders', 'size', 'published'];
+  var SEARCH_LIMITS = ['25', '50', '100'];
+  function readSearchState() {
+    var state = { q: '', cat: [], sort: 'default', limit: '25' };
+    var hash = location.hash || '';
+    var i = hash.indexOf('?');
+    if (i === -1) return state;
+    var params;
+    try { params = new URLSearchParams(hash.slice(i + 1)); } catch (e) { return state; }
+    state.q = params.get('q') || '';
+    var cats = (params.get('cat') || '').split(',').filter(Boolean).map(Number);
+    state.cat = cats.filter(function (id) { return CAT_LABEL[id] !== undefined; }).map(String);
+    var sort = params.get('sort') || 'default';
+    state.sort = SEARCH_SORTS.indexOf(sort) !== -1 ? sort : 'default';
+    var limit = params.get('limit') || '25';
+    state.limit = SEARCH_LIMITS.indexOf(limit) !== -1 ? limit : '25';
+    return state;
+  }
   function renderSearch(c) {
-    var input = el('input', { class: 'input', type: 'search', id: 'searchInput', placeholder: 'Search by title or keywords…', autocomplete: 'off' });
+    var saved = readSearchState();
+    var input = el('input', { class: 'input', type: 'search', id: 'searchInput', placeholder: 'Search by title or keywords…', autocomplete: 'off', value: saved.q });
     var catGrid = el('div', { class: 'check-grid' });
     CATS.forEach(function (cat) {
-      var box = el('input', { type: 'checkbox', value: String(cat.id), id: 'cat' + cat.id });
+      var box = el('input', { type: 'checkbox', value: String(cat.id), id: 'cat' + cat.id, checked: saved.cat.indexOf(String(cat.id)) !== -1 });
       catGrid.appendChild(el('label', { class: 'check', for: 'cat' + cat.id },
         box, el('span', { text: cat.name }), el('span', { class: 'muted', text: '(' + cat.id + ')' })));
     });
+
+    var sortSelect = el('select', { class: 'select select-sm', id: 'searchSort', 'aria-label': 'Sort results' });
+    [['default', 'Default'], ['seeders', 'Seeders'], ['size', 'Size'], ['published', 'Published']].forEach(function (pair) {
+      sortSelect.appendChild(el('option', { value: pair[0], text: pair[1] }));
+    });
+    sortSelect.value = saved.sort;
+    var limitSelect = el('select', { class: 'select select-sm', id: 'searchLimit', 'aria-label': 'Results per page' });
+    SEARCH_LIMITS.forEach(function (n) {
+      limitSelect.appendChild(el('option', { value: n, text: n + ' per page' }));
+    });
+    limitSelect.value = saved.limit;
+    var options = el('div', { class: 'search-options' },
+      el('label', { class: 'field-label' }, 'Sort by ', sortSelect),
+      el('label', { class: 'field-label' }, 'Show ', limitSelect)
+    );
+
     var count = el('span', { class: 'muted', text: '' });
     var results = el('div', { id: 'searchResults' },
       emptyState('Ready to search', 'Enter a query or choose categories, then press Search.'));
@@ -529,6 +598,7 @@
     var searchCard = el('section', { class: 'card' },
       el('div', { class: 'search-row' },
         el('div', { class: 'search-input-wrap' }, icon('search'), input), searchBtn),
+      options,
       el('div', { class: 'cat-block' }, el('div', { class: 'field-label', text: 'Categories' }), catGrid)
     );
     var resultsCard = el('section', { class: 'card' },
@@ -540,10 +610,19 @@
     function doSearch() {
       var q = input.value.trim();
       var selected = Array.prototype.slice.call(catGrid.querySelectorAll('input:checked')).map(function (x) { return x.value; });
-      if (!q && !selected.length) { toast('Enter a search term or select a category', 'warn'); return; }
+      var sort = SEARCH_SORTS.indexOf(sortSelect.value) !== -1 ? sortSelect.value : 'default';
+      var limit = SEARCH_LIMITS.indexOf(limitSelect.value) !== -1 ? limitSelect.value : '25';
+      var params = new URLSearchParams();
+      if (q) params.set('q', q);
+      if (selected.length) params.set('cat', selected.join(','));
+      params.set('sort', sort);
+      params.set('limit', limit);
+      var qs = params.toString();
+      // Updating the hash with replaceState avoids a hashchange re-render loop.
+      history.replaceState(null, '', '#/search?' + qs);
       results.replaceChildren(loadingBlock('Searching torrents…'));
       count.textContent = '';
-      api('/api/ui/search?q=' + encodeURIComponent(q) + '&cat=' + encodeURIComponent(selected.join(',')))
+      api('/api/ui/search?' + qs)
         .then(function (data) {
           if (!isLive(results)) return;
           drawResults(results, count, (data && data.items) || []);
@@ -554,7 +633,10 @@
     }
     searchBtn.addEventListener('click', doSearch);
     input.addEventListener('keydown', function (e) { if (e.key === 'Enter') doSearch(); });
+    sortSelect.addEventListener('change', doSearch);
+    limitSelect.addEventListener('change', doSearch);
     pageRefresh = doSearch;
+    if (saved.q || saved.cat.length) doSearch();
   }
 
   function drawResults(host, countEl, items) {
@@ -588,48 +670,134 @@
   }
 
   /* ---------- Page: Reseed Requests ---------- */
+  var RESEED_STATE_KEY = 'reseedUiState';
+  var RESEED_SORTS = ['newest', 'bonus', 'title'];
+  function readReseedState() {
+    var raw;
+    try { raw = localStorage.getItem(RESEED_STATE_KEY); } catch (e) { return null; }
+    if (!raw) return null;
+    try {
+      var s = JSON.parse(raw);
+      if (!s || typeof s !== 'object') return null;
+      return {
+        query: typeof s.query === 'string' ? s.query : '',
+        category: typeof s.category === 'string' ? s.category : '',
+        sort: RESEED_SORTS.indexOf(s.sort) !== -1 ? s.sort : 'newest',
+        view: s.view === 'history' ? 'history' : 'active'
+      };
+    } catch (e) { return null; }
+  }
+  function saveReseedState(state) {
+    try { localStorage.setItem(RESEED_STATE_KEY, JSON.stringify(state)); } catch (e) { /* storage unavailable */ }
+  }
   function renderReseed(c) {
-    var view = 'active';
+    var saved = readReseedState() || {};
+    var view = saved.view === 'history' ? 'history' : 'active';
+    var sort = RESEED_SORTS.indexOf(saved.sort) !== -1 ? saved.sort : 'newest';
+    var category = typeof saved.category === 'string' ? saved.category : '';
     var data = null;
+    var syncing = false;
+    var syncRunning = false;
 
     var stats = el('section', { class: 'stats-grid' });
     renderSkeletonCards(stats, 3);
 
     var tabs = el('div', { class: 'tabs' });
-    [['active', 'Active requests'], ['history', 'History']].forEach(function (pair, index) {
+    [['active', 'Active requests'], ['history', 'History']].forEach(function (pair) {
+      var isActive = view === pair[0];
       tabs.appendChild(el('button', {
-        class: 'tab' + (index === 0 ? ' active' : ''), type: 'button', text: pair[1],
+        class: 'tab' + (isActive ? ' active' : ''), type: 'button', text: pair[1],
+        'aria-pressed': isActive ? 'true' : 'false', dataset: { view: pair[0] },
         onclick: function () {
           if (view === pair[0]) return;
           view = pair[0];
-          Array.prototype.forEach.call(tabs.children, function (b, i) {
-            b.classList.toggle('active', (i === 0 ? 'active' : 'history') === view);
+          Array.prototype.forEach.call(tabs.children, function (b) {
+            var on = b.dataset.view === view;
+            b.classList.toggle('active', on);
+            b.setAttribute('aria-pressed', on ? 'true' : 'false');
           });
-          filter.value = '';
+          persist();
           body.replaceChildren(loadingBlock('Loading…'));
           load();
         }
       }));
     });
-    var filter = el('input', { class: 'input input-sm', type: 'text', placeholder: 'Filter by title or ID…', oninput: draw });
+
+    var filter = el('input', {
+      class: 'input input-sm', type: 'text', id: 'reseedFilter', placeholder: 'Filter by title or ID…',
+      'aria-label': 'Filter requests by title or ID', value: typeof saved.query === 'string' ? saved.query : '',
+      oninput: function () { persist(); draw(); }
+    });
+    var catSelect = el('select', {
+      class: 'select select-sm', id: 'reseedCategory', 'aria-label': 'Filter by category',
+      onchange: function () { category = catSelect.value; persist(); draw(); }
+    });
+    catSelect.appendChild(el('option', { value: '', text: 'All categories' }));
+    var sortSelect = el('select', {
+      class: 'select select-sm', id: 'reseedSort', 'aria-label': 'Sort requests',
+      onchange: function () { sort = sortSelect.value; persist(); draw(); }
+    });
+    [['newest', 'Newest first'], ['bonus', 'Seed bonus'], ['title', 'Title']].forEach(function (pair) {
+      sortSelect.appendChild(el('option', { value: pair[0], text: pair[1] }));
+    });
+    sortSelect.value = sort;
     var refreshBtn = el('button', { class: 'btn btn-primary btn-sm', type: 'button', text: 'Refresh', onclick: refresh });
     var body = el('div', { id: 'reseedBody' }, loadingBlock('Loading requests…'));
     var card = el('section', { class: 'card' },
-      el('div', { class: 'card-head' }, tabs, el('div', { class: 'head-tools' }, filter, refreshBtn)),
+      el('div', { class: 'card-head' }, tabs, el('div', { class: 'head-tools' },
+        filter,
+        el('label', { class: 'field-label' }, 'Category ', catSelect),
+        el('label', { class: 'field-label' }, 'Sort ', sortSelect),
+        refreshBtn
+      )),
       body
     );
     c.append(pageHead('Reseed Requests', 'Track reseed bonus requests and sync history.'), stats, card);
 
+    function persist() {
+      saveReseedState({ query: filter.value, category: catSelect.value, sort: sortSelect.value, view: view });
+    }
+    function categoryOf(r) {
+      if (r.category !== undefined && r.category !== null && r.category !== '') return r.category;
+      if (r.categoryId !== undefined && r.categoryId !== null) return r.categoryId;
+      if (r.category_id !== undefined && r.category_id !== null) return r.category_id;
+      return '';
+    }
+    function populateCategories() {
+      var seen = {};
+      var options = [el('option', { value: '', text: 'All categories' })];
+      ((data && data.requests) || []).forEach(function (r) {
+        var key = String(categoryOf(r));
+        if (!key || seen[key]) return;
+        seen[key] = true;
+        var name = r.category_name || r.categoryName || r.categoryLabel || '';
+        options.push(el('option', { value: key, text: name ? name + ' (' + key + ')' : 'Category ' + key }));
+      });
+      catSelect.replaceChildren.apply(catSelect, options);
+      catSelect.value = category && seen[category] ? category : '';
+      category = catSelect.value;
+    }
     function draw() {
       if (!data || !isLive(body)) return;
       var q = filter.value.trim().toLowerCase();
-      var list = (data.requests || []).filter(function (r) {
-        return !q || String(r.title || '').toLowerCase().indexOf(q) !== -1 ||
-          String(r.torrentId === undefined ? r.id : r.torrentId).indexOf(q) !== -1;
+      var cat = catSelect.value;
+      var list = ((data && data.requests) || []).filter(function (r) {
+        if (q && String(r.title || '').toLowerCase().indexOf(q) === -1 &&
+          String(r.torrentId === undefined ? r.id : r.torrentId).indexOf(q) === -1) return false;
+        if (cat && String(categoryOf(r)) !== cat) return false;
+        return true;
       });
+      list.sort(function (a, b) {
+        if (sort === 'bonus') return num(b.seedBonus) - num(a.seedBonus);
+        if (sort === 'title') return String(a.title || '').localeCompare(String(b.title || ''), undefined, { sensitivity: 'base' });
+        var ta = Date.parse(a.requestedAt || a.requested_at || a.requested || '') || 0;
+        var tb = Date.parse(b.requestedAt || b.requested_at || b.requested || '') || 0;
+        return tb - ta;
+      });
+      var filtering = !!(q || cat);
       if (!list.length) {
-        body.replaceChildren(emptyState(q ? 'No matching requests' : (view === 'history' ? 'No history yet' : 'No active requests'),
-          q ? 'Try a different filter.' : null));
+        body.replaceChildren(emptyState(filtering ? 'No matching requests' : (view === 'history' ? 'No history yet' : 'No active requests'),
+          filtering ? 'Try a different filter.' : null));
         return;
       }
       var tbody = el('tbody');
@@ -677,36 +845,65 @@
       }
       stats.replaceChildren.apply(stats, cards.map(cardNode));
     }
+    function pollSync() {
+      if (!isLive(body)) { syncRunning = false; return; }
+      api('/api/ui/reseed-data').then(function (res) {
+        if (!isLive(body)) { syncRunning = false; return; }
+        data = res || {};
+        var s = data && data.sync;
+        var running = !!(s && (s.syncing || s.running || s.status === 'running' || s.state === 'running'));
+        populateCategories();
+        renderStats();
+        draw();
+        if (running) { addPageTimer(setTimeout(pollSync, 3000)); } else { syncRunning = false; }
+      }).catch(function () { syncRunning = false; });
+    }
     function load() {
       api(view === 'history' ? '/api/ui/reseed-history' : '/api/ui/reseed-data')
         .then(function (res) {
           data = res || {};
           if (!isLive(body)) return;
+          populateCategories();
           renderStats();
           draw();
         })
         .catch(function () { /* toast handled */ });
+      fetchHealth();
     }
     function refresh() {
+      if (syncing || syncRunning) { toast('Sync already running', 'info'); return; }
+      syncing = true;
       refreshBtn.disabled = true;
       var old = refreshBtn.textContent;
       refreshBtn.textContent = 'Syncing…';
       api('/api/ui/reseed-refresh', { method: 'POST' })
         .then(function (res) {
-          toast(res && res.started ? 'Reseed sync started' : 'Sync already running', 'success');
+          if (!isLive(body)) return;
           if (res && res.sync && data && view === 'active') data.sync = res.sync;
-          load();
+          if (res && res.started) {
+            toast('Reseed sync started', 'success');
+            syncRunning = true;
+            addPageTimer(setTimeout(pollSync, 3000));
+          } else {
+            toast('Sync already running', 'info');
+            load();
+          }
         })
         .catch(function () { /* toast handled */ })
-        .then(function () { refreshBtn.disabled = false; refreshBtn.textContent = old; });
+        .then(function () {
+          syncing = false;
+          refreshBtn.disabled = false;
+          refreshBtn.textContent = old;
+        });
     }
     pageRefresh = load;
     load();
   }
   function syncTime(sync) {
     if (!sync || typeof sync !== 'object') return null;
-    return sync.lastSyncAt || sync.lastSync || sync.lastRunAt || sync.lastRun ||
-      sync.updatedAt || sync.timestamp || sync.lastCheckedAt || null;
+    return sync.lastSuccessfulSyncAt || sync.lastAttemptedSyncAt ||
+      sync.lastSyncAt || sync.lastSync || sync.lastRunAt || sync.lastRun ||
+      sync.updatedAt || sync.timestamp || null;
   }
 
   /* ---------- Page: Activity ---------- */
@@ -749,7 +946,7 @@
         events = (data && data.events) || [];
         if (!isLive(body)) return;
         draw();
-        setHealth((data && data.features) || {});
+        setHealth(data || {});
       }).catch(function () { /* toast handled */ });
     }
     pageRefresh = load;
@@ -768,20 +965,46 @@
 
     var keyInput = el('input', {
       class: 'input', type: 'password', id: 'keyInput', autocomplete: 'off',
+      'aria-label': 'Dashboard key',
       placeholder: getKey() ? '•••••••• (saved)' : 'Enter dashboard key'
     });
-    var keyStatus = el('div', { class: 'form-hint', text: getKey() ? 'A dashboard key is stored in this browser.' : 'No dashboard key stored.' });
+    var keyStatus = el('div', { class: 'form-hint', role: 'status', 'aria-live': 'polite', text: getKey() ? 'A dashboard key is stored in this browser.' : 'No dashboard key stored.' });
+    function setKeyStatus(text, tone) {
+      keyStatus.textContent = text || '';
+      keyStatus.className = 'form-hint' + (tone ? ' ' + tone : '');
+    }
     var saveBtn = el('button', {
       class: 'btn btn-primary', type: 'button', text: 'Save key',
-      onclick: function () {
+      onclick: async function () {
         var v = keyInput.value.trim();
-        if (!v) { toast('Enter a key first', 'warn'); return; }
-        setKey(v);
-        keyInput.value = '';
-        keyInput.placeholder = '•••••••• (saved)';
-        keyStatus.textContent = 'Dashboard key saved locally.';
-        toast('Dashboard key saved', 'success');
-        loadConfig();
+        if (!v) { setKeyStatus('Enter a key first.', 'err'); toast('Enter a key first', 'warn'); keyInput.focus(); return; }
+        saveBtn.disabled = true;
+        var old = saveBtn.textContent;
+        saveBtn.textContent = 'Verifying…';
+        setKeyStatus('Verifying dashboard key…');
+        try {
+          var res = await fetch('/api/ui/config', { headers: { 'X-Dashboard-Key': v } });
+          if (res.status === 401 || res.status === 403) throw new Error('That key was not accepted.');
+          if (!res.ok) throw new Error('Could not verify key (HTTP ' + res.status + ').');
+          var cfg = await res.json();
+          config = cfg && typeof cfg === 'object' ? cfg : config;
+          setKey(v);
+          keyInput.value = '';
+          keyInput.placeholder = '•••••••• (saved)';
+          setKeyStatus('Dashboard key verified and saved.', 'ok');
+          toast('Dashboard key saved', 'success');
+          updateSidebarFooter();
+          loadConfig();
+          fetchHealth();
+        } catch (e) {
+          var msg = e && e.message ? e.message : 'verification failed';
+          setKeyStatus('Key not saved: ' + msg + '.', 'err');
+          toast('Key not saved: ' + msg, 'error');
+          keyInput.select();
+        } finally {
+          saveBtn.disabled = false;
+          saveBtn.textContent = old;
+        }
       }
     });
     var testBtn = el('button', {
@@ -790,11 +1013,12 @@
         testBtn.disabled = true;
         var old = testBtn.textContent;
         testBtn.textContent = 'Testing…';
+        setKeyStatus('Testing connection…');
         api('/api/ui/config').then(function (res) {
-          keyStatus.textContent = 'Connection OK · version ' + (res && res.version ? res.version : '—');
+          setKeyStatus('Connection OK · version ' + (res && res.version ? res.version : '—'), 'ok');
           toast('Connection successful', 'success');
         }).catch(function (e) {
-          keyStatus.textContent = 'Connection failed: ' + e.message;
+          setKeyStatus('Connection failed: ' + e.message, 'err');
         }).then(function () { testBtn.disabled = false; testBtn.textContent = old; });
       }
     });
@@ -825,6 +1049,7 @@
             el('div', { class: 'kv-val', text: String(row[1]) }));
         }));
       }).catch(function () { /* toast handled */ });
+      fetchHealth();
     }
     pageRefresh = loadConfig;
     loadConfig();
@@ -845,6 +1070,7 @@
     updateSidebarFooter();
     if (config.authRequired && !getKey()) { showLogin(); return; }
     startRouter();
+    fetchHealth();
   }
   init();
 })();

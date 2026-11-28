@@ -219,6 +219,32 @@ export function renderDashboard(): string {
   </div>
 
   <script>
+    // The key lives only in this browser. Attach it to every request so the
+    // static dashboard keeps working when DASHBOARD_API_KEY is configured.
+    function getDashboardKey() {
+      try { return localStorage.getItem("dashboardKey") || ""; } catch (e) { return ""; }
+    }
+    (function installAuthenticatedFetch() {
+      var nativeFetch = window.fetch.bind(window);
+      window.fetch = function (input, init) {
+        var key = getDashboardKey();
+        if (!key) return nativeFetch(input, init);
+        var headers = new Headers((init && init.headers) || (input && input.headers) || undefined);
+        headers.set("X-Dashboard-Key", key);
+        return nativeFetch(input, Object.assign({}, init || {}, { headers: headers }));
+      };
+    })();
+
+    // Escape every server-supplied value before it is placed in markup.
+    function escapeHtml(value) {
+      return String(value == null ? "" : value)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
     function formatUptime(sec) {
       if (sec < 60) return sec + "s";
       const m = Math.floor(sec / 60);
@@ -262,14 +288,14 @@ export function renderDashboard(): string {
             const latency = f.latencyMs ? f.latencyMs + "ms" : "-";
             return \`<div class="feature-item">
               <div class="feature-item-header">
-                <span class="feature-name">\${f.name}</span>
-                <span class="fbadge \${badgeClass}">\${f.status}</span>
+                <span class="feature-name">\${escapeHtml(f.name)}</span>
+                <span class="fbadge \${badgeClass}">\${escapeHtml(f.status)}</span>
               </div>
               <div class="feature-meta">
-                <span>Latency: <strong>\${latency}</strong></span>
-                <span>Checked: <strong>\${time}</strong></span>
+                <span>Latency: <strong>\${escapeHtml(latency)}</strong></span>
+                <span>Checked: <strong>\${escapeHtml(time)}</strong></span>
               </div>
-              \${f.details ? \`<div class="feature-details">\${f.details}</div>\` : ""}
+              \${f.details ? \`<div class="feature-details">\${escapeHtml(f.details)}</div>\` : ""}
             </div>\`;
           }).join("");
         }
@@ -278,9 +304,10 @@ export function renderDashboard(): string {
         if (data.events && data.events.length > 0) {
           eventsList.innerHTML = data.events.slice().reverse().map(e => {
             const time = new Date(e.timestamp).toLocaleTimeString();
-            return \`<li class="event-item level-\${e.level}">
-              <span class="event-time">\${time}</span>
-              <span class="event-msg">[\${e.level.toUpperCase()}] \${e.message}</span>
+            const level = ["info", "warn", "error"].includes(e.level) ? e.level : "info";
+            return \`<li class="event-item level-\${level}">
+              <span class="event-time">\${escapeHtml(time)}</span>
+              <span class="event-msg">[\${escapeHtml(String(e.level).toUpperCase())}] \${escapeHtml(e.message)}</span>
             </li>\`;
           }).join("");
         }

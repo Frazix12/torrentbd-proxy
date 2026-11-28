@@ -3,6 +3,13 @@
   "module": "src/index.ts",
   "type": "module",
   "private": true,
+  "scripts": {
+    "typecheck": "bunx tsc --noEmit",
+    "test": "bun test"
+  },
+  "engines": {
+    "bun": ">=1.4.5"
+  },
   "devDependencies": {
     "@types/bun": "^1.4.5",
     "typescript": "^7.0.2"

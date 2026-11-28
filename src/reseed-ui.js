@@ -2,6 +2,40 @@
 // Browser filtering, sorting, safe DOM rendering, and refresh behavior for reseed requests.
 
 /**
+ * Headers that authorize browser requests when a dashboard key is configured.
+ * @returns {Record<string, string>}
+ */
+function authHeaders() {
+  try {
+    const key =
+      typeof localStorage !== "undefined"
+        ? localStorage.getItem("dashboardKey") || ""
+        : "";
+    return key ? { "X-Dashboard-Key": key } : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+/**
+ * Allow only http(s) URLs for links. Blocks javascript:, data:, etc.
+ * @param {string | null | undefined} value
+ * @returns {string | null}
+ */
+export function safeUrl(value) {
+  if (typeof value !== "string" || !value) return null;
+  try {
+    const base =
+      typeof window !== "undefined" ? window.location.href : "http://localhost/";
+    const url = new URL(value, base);
+    if (url.protocol === "http:" || url.protocol === "https:") return url.href;
+  } catch (e) {
+    /* invalid URL */
+  }
+  return null;
+}
+
+/**
  * Extracts YYYY-MM-DD from a date string or timestamp.
  * @param {string | null | undefined} str
  * @returns {string | null}
@@ -281,6 +315,9 @@ function updateSummaryCards(data) {
       syncTimeEl.textContent = new Date(
         sync.lastSuccessfulSyncAt,
       ).toLocaleString();
+    } else if (sync.lastAttemptedSyncAt) {
+      syncTimeEl.textContent =
+        new Date(sync.lastAttemptedSyncAt).toLocaleString() + " (attempted)";
     } else {
       syncTimeEl.textContent = "Never";
     }
@@ -514,9 +551,10 @@ function renderTableRows(items) {
     // 1. Torrent title
     const tdTitle = document.createElement("td");
     const titleText = row.title || `Torrent #${row.torrentId}`;
-    if (row.detailsUrl && /^https?:\/\//i.test(row.detailsUrl)) {
+    const detailsUrl = safeUrl(row.detailsUrl);
+    if (detailsUrl) {
       const a = document.createElement("a");
-      a.href = row.detailsUrl;
+      a.href = detailsUrl;
       a.textContent = titleText;
       a.target = "_blank";
       a.rel = "noopener noreferrer";
@@ -574,9 +612,9 @@ function renderTableRows(items) {
     }
 
     // Open on TorrentBD link
-    if (row.detailsUrl && /^https?:\/\//i.test(row.detailsUrl)) {
+    if (detailsUrl) {
       const extLink = document.createElement("a");
-      extLink.href = row.detailsUrl;
+      extLink.href = detailsUrl;
       extLink.textContent = "Open on TBD";
       extLink.target = "_blank";
       extLink.rel = "noopener noreferrer";
@@ -625,9 +663,10 @@ function renderGridRows(items) {
     const titleContainer = document.createElement("div");
     titleContainer.className = "card-title-container";
     const titleText = row.title || `Torrent #${row.torrentId}`;
-    if (row.detailsUrl && /^https?:\/\//i.test(row.detailsUrl)) {
+    const detailsUrl = safeUrl(row.detailsUrl);
+    if (detailsUrl) {
       const a = document.createElement("a");
-      a.href = row.detailsUrl;
+      a.href = detailsUrl;
       a.textContent = titleText;
       a.target = "_blank";
       a.rel = "noopener noreferrer";
@@ -673,9 +712,9 @@ function renderGridRows(items) {
       cardActions.appendChild(dlLink);
     }
 
-    if (row.detailsUrl && /^https?:\/\//i.test(row.detailsUrl)) {
+    if (detailsUrl) {
       const extLink = document.createElement("a");
-      extLink.href = row.detailsUrl;
+      extLink.href = detailsUrl;
       extLink.textContent = "Open on TBD";
       extLink.target = "_blank";
       extLink.rel = "noopener noreferrer";
@@ -704,7 +743,7 @@ function createMetaRow(label, value) {
 
 async function loadData() {
   try {
-    const res = await fetch("/reseed-data");
+    const res = await fetch("/reseed-data", { headers: authHeaders() });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
 
@@ -745,18 +784,41 @@ async function loadData() {
   }
 }
 
+let syncInFlight = false;
+let syncRunning = false;
+
 async function handleRefreshClick() {
+  // Ignore rapid clicks: one POST at a time, and no new sync while one runs.
+  if (syncInFlight || syncRunning) return;
   const btn = document.getElementById("refreshBtn");
+  syncInFlight = true;
   if (btn) {
     btn.disabled = true;
     btn.textContent = "Syncing...";
   }
 
   try {
-    await fetch("/reseed-refresh", { method: "POST" });
-    pollUntilSyncComplete();
+    const res = await fetch("/reseed-refresh", {
+      method: "POST",
+      headers: authHeaders(),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const payload = await res.json().catch(() => ({}));
+    if (payload && payload.started) {
+      pollUntilSyncComplete();
+    } else {
+      await loadData();
+    }
   } catch (err) {
     console.error("Failed to trigger refresh:", err);
+    const errorEl = document.getElementById("errorState");
+    if (errorEl) {
+      errorEl.textContent = `Failed to start sync: ${err}`;
+      errorEl.style.display = "block";
+    }
+  } finally {
+    syncInFlight = false;
+    // The button is always interactive again; syncRunning prevents a second sync.
     if (btn) {
       btn.disabled = false;
       btn.textContent = "Refresh";
@@ -765,24 +827,32 @@ async function handleRefreshClick() {
 }
 
 let pollTimer = null;
+function stopPolling() {
+  if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+  syncRunning = false;
+}
 function pollUntilSyncComplete() {
-  if (pollTimer) clearInterval(pollTimer);
+  stopPolling();
+  syncRunning = true;
 
   pollTimer = setInterval(async () => {
     try {
-      const res = await fetch("/reseed-data");
-      if (!res.ok) return;
+      const res = await fetch("/reseed-data", { headers: authHeaders() });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       updateSummaryCards(data);
 
       if (!data.sync || data.sync.state !== "running") {
-        clearInterval(pollTimer);
-        pollTimer = null;
+        stopPolling();
         await loadData();
       }
-    } catch {
-      clearInterval(pollTimer);
-      pollTimer = null;
+    } catch (err) {
+      console.error("Sync poll failed:", err);
+      stopPolling();
+      await loadData();
     }
   }, 2000);
 }
@@ -909,8 +979,12 @@ function init() {
 
   loadData();
 
-  // Periodic reload every 30 seconds
-  setInterval(loadData, 30000);
+  // Periodic reload every 30 seconds; stop all timers when the page unloads.
+  const autoReloadTimer = setInterval(loadData, 30000);
+  window.addEventListener("beforeunload", () => {
+    stopPolling();
+    clearInterval(autoReloadTimer);
+  });
 
   // Load history section (once — user expands the <details> to see it)
   loadHistory();
@@ -924,7 +998,7 @@ async function loadHistory() {
   const countEl = document.getElementById("historyCount");
   if (!container) return;
   try {
-    const res = await fetch("/reseed-history");
+    const res = await fetch("/reseed-history", { headers: authHeaders() });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     const rows = Array.isArray(data.requests) ? data.requests : [];
@@ -949,11 +1023,12 @@ async function loadHistory() {
       const titleTd = document.createElement("td");
       titleTd.style.cssText =
         "padding:6px 8px;max-width:400px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
-      if (row.detailsUrl) {
+      const detailsUrl = safeUrl(row.detailsUrl);
+      if (detailsUrl) {
         const a = document.createElement("a");
-        a.href = row.detailsUrl;
+        a.href = detailsUrl;
         a.target = "_blank";
-        a.rel = "noopener";
+        a.rel = "noopener noreferrer";
         a.textContent = row.title || row.torrentId;
         a.style.color = "var(--accent)";
         titleTd.appendChild(a);

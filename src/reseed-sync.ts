@@ -10,6 +10,7 @@ import {
 import type { ReseedStore } from "./reseed-store";
 import { runtimeStatus, type StatusLevel } from "./status";
 import { notify } from "./notify";
+import { safeError } from "./logger";
 
 export interface ReseedSyncDeps {
   baseUrl?: string;
@@ -52,12 +53,15 @@ export async function syncReseedRequests(
     const requestsMap = new Map<string, ReseedRequestInput>();
     let currentUrl: string | null =
       `${baseUrl.replace(/\/+$/, "")}/reseed-requests.php`;
+    let pagesFetched = 0;
+    let sawOnlyEmptyPages = true;
 
     while (currentUrl) {
       if (visited.has(currentUrl)) {
         throw new Error("Pagination loop detected");
       }
       visited.add(currentUrl);
+      pagesFetched += 1;
 
       const html = await fetchPage(currentUrl);
       const parsed = parsePage(html, baseUrl);
@@ -67,16 +71,32 @@ export async function syncReseedRequests(
           requestsMap.set(req.torrentId, req);
         }
       }
+      if (parsed.requests.length > 0) sawOnlyEmptyPages = false;
 
       currentUrl = parsed.nextUrl;
     }
 
-    const completedAt = now();
     const requests = Array.from(requestsMap.values());
+    // A recognized-but-empty page (e.g. a login/challenge page) must never
+    // soft-delete every active request. Only an unauthenticated first sync is
+    // allowed to replace the snapshot with an empty one.
+    const existingActive = deps.store.list?.() ?? [];
+    if (
+      requests.length === 0 &&
+      pagesFetched > 0 &&
+      sawOnlyEmptyPages &&
+      existingActive.length > 0
+    ) {
+      throw new Error(
+        "Reseed feed returned no requests; refusing to clear the existing snapshot",
+      );
+    }
+
+    const completedAt = now();
     deps.store.replaceSnapshot(requests, completedAt);
     return requests.length;
   } catch (err) {
-    const errorMsg = err instanceof Error ? err.message : String(err);
+    const errorMsg = safeError(err);
     deps.store.markFailed(now(), errorMsg);
     record("error", `[reseed-sync] Error: ${errorMsg}`);
     notify(`[TorrentBD] Reseed sync failed: ${errorMsg}`);

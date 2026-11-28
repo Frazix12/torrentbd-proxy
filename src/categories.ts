@@ -44,12 +44,12 @@ export const CATEGORIES: Category[] = [
   { tbdTitle: "TV - Episodes - 720p | 1080p", torznabId: 5040, group: "TV" },
   { tbdTitle: "TV - Episodes SD", torznabId: 5030, group: "TV" },
   { tbdTitle: "TV - Packs 4K", torznabId: 5070, group: "TV" },
-  { tbdTitle: "TV - Packs - 720p | 1080p", torznabId: 5040, group: "TV" }, // already correct
+  { tbdTitle: "TV - Packs - 720p | 1080p", torznabId: 5040, group: "TV" },
   { tbdTitle: "TV - Packs SD", torznabId: 5030, group: "TV" },
   { tbdTitle: "TV - Awards | Ceremonies", torznabId: 5000, group: "TV" },
   // Anime / Cartoons
   { tbdTitle: "Anime - All", torznabId: 5070, group: "Anime" },
-  { tbdTitle: "Cartoons - All", torznabId: 5070, group: "TV" },
+  { tbdTitle: "Cartoons - All", torznabId: 5070, group: "Cartoons" },
   // Games
   { tbdTitle: "Games - PC", torznabId: 1010, group: "Games" },
   { tbdTitle: "Games - Cracks | Patches", torznabId: 1010, group: "Games" },
@@ -91,7 +91,6 @@ export const CATEGORIES: Category[] = [
 ];
 
 // Normalizes TBD's img title attribute to match CATEGORIES entries.
-// TBD uses "Movies: Blu-Ray 720p" (colon); CATEGORIES use "Movies - Blu-Ray 720p" (dash).
 function normalizeTbdTitle(title: string): string {
   return title.replace(/^([^:]+):\s+/, "$1 - ");
 }
@@ -104,24 +103,30 @@ export function tbdTitleToTorznabId(title: string): number {
 }
 
 // Maps Torznab category IDs to TBD group names for ajsearch.php.
-// Range-based: 2000-2999 → Movies, 5000-5059 → TV, etc.
+// Specific IDs are matched before broad ranges so 5002 (Documentaries) is
+// not swallowed by 5000-5059 (TV), and 5070 covers all TV/anime variants.
 export function torznabCatsToGroups(cats: string | undefined): string[] {
   if (!cats || cats === "0") return [];
   const ids = cats
     .split(",")
-    .map(Number)
-    .filter((n) => !isNaN(n) && n > 0);
+    .map((part) => Number(part.trim()))
+    .filter((n) => Number.isInteger(n) && n > 0);
   const groups = new Set<string>();
   for (const id of ids) {
-    if (id >= 2000 && id <= 2999) groups.add("Movies");
-    else if (id >= 5000 && id <= 5059) groups.add("TV");
+    if (id === 5002) groups.add("Documentaries");
+    else if (id >= 8000 && id <= 8999) groups.add("Other");
+    else if (id >= 2000 && id <= 2999) groups.add("Movies");
     else if (id === 5060) groups.add("Sports");
-    else if (id >= 5070 && id <= 5079) groups.add("Anime");
+    else if (id >= 5070 && id <= 5079) {
+      groups.add("TV");
+      groups.add("Anime");
+      groups.add("Cartoons");
+    }
+    else if (id >= 5000 && id <= 5059) groups.add("TV");
     else if (id >= 1000 && id <= 1999) groups.add("Games");
     else if (id >= 4000 && id <= 4999) groups.add("Apps");
     else if (id >= 3000 && id <= 3999) groups.add("Music");
     else if (id >= 7000 && id <= 7999) groups.add("Books");
-    else if (id === 5002) groups.add("Documentaries");
   }
   return [...groups];
 }

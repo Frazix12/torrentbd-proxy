@@ -8,12 +8,25 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # All env needed by the app/tests lives at job level so every step (and
+    # every test file, including when run alone) sees the same configuration.
+    env:
+      NODE_ENV: test
+      TBD_USERNAME: test@example.com
+      TBD_PASSWORD: test-password
+      TBD_TOTP_SECRET: JBSWY3DPEHPK3PXP
+      PROXY_API_KEY: test-api-key
+      DASHBOARD_API_KEY: ""
+      CLOAKBROWSER_LICENSE_KEY: test-license
+      CACHE_DB_PATH: ":memory:"
+      RESEED_DB_PATH: ":memory:"
+      TZ: Asia/Dhaka
     steps:
       - uses: actions/checkout@v4
 
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: 1.4.5
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -22,10 +35,16 @@ jobs:
         run: bunx tsc --noEmit
 
       - name: Test
-        env:
-          NODE_ENV: test
-          TBD_USERNAME: test@example.com
-          TBD_PASSWORD: test-password
-          TBD_TOTP_SECRET: JBSWY3DPEHPK3PXP
-          PROXY_API_KEY: test-api-key
         run: bun test
+
+      - name: Build Docker image
+        run: docker build -t torrentbd-proxy:ci .
+
+      - name: Validate docker-compose configuration
+        # compose.yml declares `env_file: .env`, which is gitignored. Create a
+        # stub file so `config` can resolve; real values come from inline env.
+        env:
+          TBD_BASE_URL: https://www.torrentbd.net
+        run: |
+          : > .env
+          docker compose config --quiet

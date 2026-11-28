@@ -55,7 +55,8 @@ export const config = {
       : `${cloakProfileDir}/cache.sqlite`),
   notifyWebhookUrl: process.env.NOTIFY_WEBHOOK_URL ?? "",
 
-  // Optional dashboard access key. Empty = LAN access stays open (legacy behaviour).
+  // Dashboard access key. Empty = open access; compose binds to localhost by
+  // default, but a key should still be set on any publicly reachable deploy.
   dashboardApiKey: process.env.DASHBOARD_API_KEY ?? "",
   // Canonical external URL used in Torznab enclosure links. Empty = derive from request.
   publicBaseUrl: publicBaseUrl(process.env.PUBLIC_BASE_URL),
@@ -64,4 +65,31 @@ export const config = {
   logLevel: (process.env.LOG_LEVEL ?? "info").toLowerCase(),
   rateLimitMax: numberEnv("RATE_LIMIT_MAX", 30),
   rateLimitWindowMs: numberEnv("RATE_LIMIT_WINDOW_MS", 60_000),
+  // CloakBrowser 0.7.x requires a license key on every launch. The free tier
+  // allows exactly one concurrent browser session.
+  cloakLicenseKey: process.env.CLOAKBROWSER_LICENSE_KEY ?? "",
+  // Browser timezone must match the visitor IP geolocation or Cloudflare's
+  // interstitial never clears. docker-compose sets this explicitly.
+  browserTimeZone: process.env.TZ ?? "UTC",
 };
+
+/**
+ * Fail fast on a misconfigured production deployment. Tests inject a dummy
+ * license key through the shared test preload and are intentionally exempt.
+ */
+export function validateRuntimeConfig(): void {
+  if (process.env.NODE_ENV === "test") return;
+  if (!config.cloakLicenseKey.trim()) {
+    throw new Error(
+      "Missing required env var: CLOAKBROWSER_LICENSE_KEY — " +
+        "CloakBrowser 0.7.x requires a license key (free tier: https://cloakbrowser.dev/free). " +
+        "Only one browser session may run at a time on the free plan.",
+    );
+  }
+  if (!config.dashboardApiKey.trim()) {
+    console.warn(
+      "[config] DASHBOARD_API_KEY is empty: dashboard, reseed and metrics " +
+        "routes are open to anyone who can reach the port.",
+    );
+  }
+}

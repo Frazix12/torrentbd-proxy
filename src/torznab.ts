@@ -2,6 +2,7 @@
 // Builds Torznab-compliant XML responses for Prowlarr.
 // Torznab spec: http://torznab.com/schemas/2015/feed
 
+import { config } from "./config";
 import { CATEGORIES } from "./categories";
 import type { TorrentItem } from "./parser";
 
@@ -10,7 +11,8 @@ function xmlEscape(s: string): string {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
 }
 
 function toRfc2822(date: Date): string {
@@ -53,16 +55,17 @@ function buildCategoryElements(): string {
 }
 
 export function buildCapsXml(): string {
+  const params = "q,cat,limit,offset";
   return `<?xml version="1.0" encoding="UTF-8"?>
 <caps>
   <server title="TorrentBD Proxy"/>
   <limits max="100" default="100"/>
   <searching>
-    <search available="yes" supportedParams="q"/>
-    <tv-search available="yes" supportedParams="q,season,ep"/>
-    <movie-search available="yes" supportedParams="q"/>
-    <music-search available="yes" supportedParams="q"/>
-    <book-search available="yes" supportedParams="q"/>
+    <search available="yes" supportedParams="${params}"/>
+    <tv-search available="yes" supportedParams="${params},season,ep"/>
+    <movie-search available="yes" supportedParams="${params}"/>
+    <music-search available="yes" supportedParams="${params}"/>
+    <book-search available="yes" supportedParams="${params}"/>
   </searching>
   <categories>
 ${buildCategoryElements()}
@@ -77,8 +80,14 @@ export function buildSearchXml(
 ): string {
   const itemsXml = items
     .map((item) => {
-      const guid = `https://www.torrentbd.net/torrents-details.php?id=${item.id}`;
-      const dlUrl = `${proxyBaseUrl}/download?id=${item.id}&apikey=${apiKey}`;
+      // Derive the stable site GUID from configured base URL, not a
+      // hardcoded host. Encode the API key so special characters are safe.
+      const guid = `${config.tbdBaseUrl.replace(/\/$/, "")}/torrents-details.php?id=${encodeURIComponent(item.id)}`;
+      const query = new URLSearchParams({
+        id: item.id,
+        apikey: apiKey,
+      }).toString();
+      const dlUrl = `${proxyBaseUrl.replace(/\/$/, "")}/download?${query}`;
       const peers = item.seeders + item.leechers;
 
       return `    <item>
@@ -104,7 +113,7 @@ export function buildSearchXml(
 <rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
   <channel>
     <title>TorrentBD</title>
-${itemsXml}
+ ${itemsXml}
   </channel>
 </rss>`;
 }

@@ -143,9 +143,8 @@ describe("reseed routes", () => {
     const res = await torrentDownloadResponse("99", throwingDownloader);
     expect(res.status).toBe(502);
     const text = await res.text();
-    expect(text).toContain(
-      "Download failed: Error: Upstream network connection timed out",
-    );
+    // Error details stay in the redacted server log, not in the HTTP response.
+    expect(text).toBe("Download failed");
   });
 
   it("supports createApp with dependency injection for fully isolated route testing", async () => {
@@ -182,7 +181,7 @@ describe("reseed routes", () => {
     };
 
     const injectedDownloader = async (id: string) => {
-      if (id === "fail") {
+      if (id === "999") {
         throw new Error("Simulated upstream error");
       }
       return new Response("binary torrent data", {
@@ -228,8 +227,9 @@ describe("reseed routes", () => {
     expect(await dlSuccess.text()).toBe("binary torrent data");
 
     // Test GET /reseed-download error mapping
-    const dlFail = await isolatedApp.request("/reseed-download?id=0"); // id "0" passes regex /^\d+$/ but we can handle failure
-    const dlFailureDirect = await torrentDownloadResponse("fail", injectedDownloader);
+    const dlFail = await isolatedApp.request("/reseed-download?id=999");
+    expect(dlFail.status).toBe(502);
+    const dlFailureDirect = await torrentDownloadResponse("999", injectedDownloader);
     expect(dlFailureDirect.status).toBe(502);
 
     isolatedStore.close();

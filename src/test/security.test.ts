@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { createApp } from "../index";
+import { config } from "../config";
 import { redact } from "../logger";
 import { safeEqual } from "../auth";
 import { singleFlight } from "../inflight";
@@ -24,11 +25,16 @@ describe("security & infrastructure", () => {
 
   it("accepts the Torznab API key from either query or header", async () => {
     const app = createApp();
-    const viaQuery = await app.request("/api?t=caps&apikey=k");
+    // Derive the expected key from config so this test passes in isolation
+    // (with the preloaded default) and when PROXY_API_KEY is overridden.
+    const apiKey = config.proxyApiKey;
+    const viaQuery = await app.request(
+      `/api?t=caps&apikey=${encodeURIComponent(apiKey)}`,
+    );
     expect(viaQuery.status).toBe(200);
 
     const viaHeader = await app.request("/api?t=caps", {
-      headers: { "X-Api-Key": "k" },
+      headers: { "X-Api-Key": apiKey },
     });
     expect(viaHeader.status).toBe(200);
 
@@ -36,12 +42,15 @@ describe("security & infrastructure", () => {
     expect(rejected.status).toBe(403);
   });
 
-  it("exposes the UI config endpoint when dashboard auth is unset", async () => {
+  it("exposes the UI config endpoint with the dashboard auth state", async () => {
     const app = createApp();
-    const res = await app.request("/api/ui/config");
+    const headers = config.dashboardApiKey
+      ? { "X-Dashboard-Key": config.dashboardApiKey }
+      : undefined;
+    const res = await app.request("/api/ui/config", { headers });
     expect(res.status).toBe(200);
     const body = (await res.json()) as { authRequired: boolean; version: string };
-    expect(body.authRequired).toBe(false);
+    expect(body.authRequired).toBe(config.dashboardApiKey.length > 0);
     expect(typeof body.version).toBe("string");
   });
 

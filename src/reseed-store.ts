@@ -230,9 +230,11 @@ export function createReseedStore(path: string): ReseedStore {
     WHERE singleton = 1;
   `);
 
+  // removed_at is stored as an ISO 8601 string; compare against an ISO cutoff
+  // rather than SQLite's datetime() (different lexical format = never matches).
   const pruneHistoryStmt = db.prepare(`
     DELETE FROM reseed_requests
-    WHERE removed_at < datetime('now', '-30 days');
+    WHERE removed_at < ?;
   `);
 
   const replaceTx = db.transaction(
@@ -262,7 +264,9 @@ export function createReseedStore(path: string): ReseedStore {
       }
 
       // Prune history older than 30 days
-      pruneHistoryStmt.run();
+      pruneHistoryStmt.run(
+        new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString(),
+      );
 
       updateSuccessMetaStmt.run(at, at);
     },
