@@ -4,13 +4,13 @@
   "type": "module",
   "private": true,
   "devDependencies": {
-    "@types/bun": "latest",
+    "@types/bun": "^1.4.5",
     "typescript": "^7.0.2"
   },
   "dependencies": {
     "cheerio": "^1.2.0",
-    "cloakbrowser": "^0.5.12",
-    "hono": "^4.13.19",
+    "cloakbrowser": "^0.7.3",
+    "hono": "^4.13.23",
     "otpauth": "^9.6.0",
     "playwright-core": "^1.65.1"
   }

@@ -3,7 +3,7 @@
 // Handles Cloudflare bypass, reCAPTCHA v3, and TOTP 2FA.
 
 import { launchPersistentContext } from "cloakbrowser";
-import type { Frame, Page } from "playwright-core";
+import type { Page } from "playwright-core";
 import { TOTP } from "otpauth";
 import { config } from "./config";
 import { runtimeStatus } from "./status";
@@ -70,132 +70,19 @@ function cookiesToHeader(
   return cookies.map((c) => `${c.name}=${c.value}`).join("; ");
 }
 
-const TURNSTILE_FRAME_URLS = ["challenges.cloudflare.com", "challenge-platform"];
-const MIN_CLICK_INTERVAL_MS = 2500;
-
-async function turnstileResponseSolved(page: Page): Promise<boolean> {
-  try {
-    return await page.evaluate(() => {
-      const fields = document.querySelectorAll<HTMLInputElement>(
-        'input[name="cf-turnstile-response"]',
-      );
-      return Array.from(fields).some((field) => Boolean(field.value));
-    });
-  } catch {
-    return false;
-  }
-}
-
-async function solveTurnstileUntilResolved(
-  page: Page,
+/**
+ * Wait for a Cloudflare interstitial to clear and the page target to become
+ * usable. When the browser's timezone matches the visitor's IP, the
+ * interstitial clears on its own. Synthetic clicks/reloads inside the
+ * challenge only add automation-like traffic and can prevent it from clearing.
+ */
+async function waitUntilResolved(
   isTargetResolved: () => Promise<boolean>,
   maxWaitMs = 45000,
 ): Promise<boolean> {
   const start = Date.now();
-  let lastClickTime = 0;
-  let failedClicks = 0;
-  let reloads = 0;
-  let loggedFrameUrl = "";
-
   while (Date.now() - start < maxWaitMs) {
     if (await isTargetResolved()) return true;
-    if (await turnstileResponseSolved(page)) {
-      console.log("[session] Cloudflare Turnstile challenge solved.");
-      runtimeStatus.record("info", "Cloudflare Turnstile challenge solved.");
-      return true;
-    }
-
-    const frame = page
-      .frames()
-      .find((f: Frame) =>
-        TURNSTILE_FRAME_URLS.some((needle) => f.url().includes(needle)),
-      );
-
-    if (frame) {
-      const frameUrl = frame.url();
-      if (frameUrl !== loggedFrameUrl) {
-        loggedFrameUrl = frameUrl;
-        metrics.challenge();
-        logger.info(
-          "session",
-          "Cloudflare Turnstile challenge detected — attempting to solve...",
-        );
-        runtimeStatus.record(
-          "info",
-          "Cloudflare Turnstile challenge detected — attempting to solve...",
-        );
-      }
-
-      const now = Date.now();
-      if (now - lastClickTime > MIN_CLICK_INTERVAL_MS) {
-        let clicked = false;
-
-        // Prefer clicking the real checkbox inside the challenge iframe.
-        for (const selector of [
-          'input[type="checkbox"]',
-          ".cf-turnstile",
-          '[role="checkbox"]',
-        ]) {
-          try {
-            const locator = frame.locator(selector).first();
-            if ((await locator.count()) === 0) continue;
-            await locator.click({ timeout: 1500, force: true });
-            clicked = true;
-            break;
-          } catch {
-            // Selector did not match or element was not clickable — try the next one.
-          }
-        }
-
-        // Fall back to a click near the checkbox inside the widget bounding box.
-        if (!clicked) {
-          try {
-            const frameEl = await frame.frameElement();
-            const box = await frameEl.boundingBox();
-            if (box && box.width > 0 && box.height > 0) {
-              await page.mouse.click(box.x + 14, box.y + box.height / 2);
-              clicked = true;
-            }
-          } catch {
-            // Frame may be re-rendering or navigating.
-          }
-        }
-
-        if (clicked) {
-          lastClickTime = Date.now();
-          failedClicks += 1;
-          console.log(
-            `[session] Clicked Turnstile verification box (attempt ${failedClicks})...`,
-          );
-          runtimeStatus.record(
-            "info",
-            `Clicked Turnstile verification box (attempt ${failedClicks})...`,
-          );
-        }
-      }
-    }
-
-    // If repeated clicks make no progress, reload to get a fresh challenge.
-    if (failedClicks >= 6 && reloads < 2) {
-      reloads += 1;
-      failedClicks = 0;
-      lastClickTime = Date.now();
-      console.log(
-        `[session] Turnstile not resolving — reloading challenge (${reloads}/2). ` +
-          "If this keeps happening, set a free CLOAKBROWSER_LICENSE_KEY in .env and rebuild " +
-          "to use the latest browser build that auto-solves challenges.",
-      );
-      runtimeStatus.record(
-        "warn",
-        `Turnstile not resolving — reloading challenge (${reloads}/2).`,
-      );
-      try {
-        await page.reload({ waitUntil: "domcontentloaded", timeout: 25000 });
-      } catch {
-        // Navigation may have been interrupted; keep looping.
-      }
-    }
-
     await new Promise((r) => setTimeout(r, 500));
   }
   return isTargetResolved();
@@ -230,8 +117,7 @@ async function syncSession(): Promise<void> {
           waitUntil: "domcontentloaded",
           timeout: 25000,
         });
-        await solveTurnstileUntilResolved(
-          page,
+        await waitUntilResolved(
           async () => {
             const title = await page.title();
             return !title.includes("Just a moment");
@@ -290,9 +176,8 @@ async function syncSession(): Promise<void> {
       waitUntil: "domcontentloaded",
       timeout: 60000,
     });
-    // Handle Cloudflare Turnstile until #username is ready
-    const usernameVisible = await solveTurnstileUntilResolved(
-      page,
+    // Wait for the Cloudflare interstitial to clear and the login form to render.
+    const usernameVisible = await waitUntilResolved(
       async () => {
         try {
           const el = await page.$("#username");
@@ -307,7 +192,7 @@ async function syncSession(): Promise<void> {
     );
     if (!usernameVisible) {
       throw new Error(
-        "[session] Login form (#username) did not appear after 45s — Turnstile may be blocking",
+        "[session] Login form (#username) did not appear after 45s — Cloudflare challenge did not clear",
       );
     }
     // Ensure Google reCAPTCHA v3 script is loaded and ready

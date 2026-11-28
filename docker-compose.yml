@@ -9,6 +9,12 @@ services:
     environment:
       - PORT=6950
       - CLOAK_PROFILE_DIR=/data/cloak-profile
+      # Cloudflare matches the browser's JavaScript timezone against the
+      # visitor's IP. UTC here with a Dhaka IP makes the stealth browser look
+      # automated and the login interstitial never clears. Mounting
+      # /etc/localtime is not enough: Node/Bun still resolve Intl to UTC from
+      # the symlink target, so set TZ explicitly for the app and browser.
+      - TZ=${TZ:-Asia/Dhaka}
     volumes:
       - cloak-profile:/data/cloak-profile
     shm_size: 2gb
