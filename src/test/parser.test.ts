@@ -1,6 +1,6 @@
 // src/test/parser.test.ts
 import { describe, it, expect } from "bun:test";
-import { parseSearchResults, parseBrowseResults } from "../parser";
+import { parseSearchResults, parseBrowseResults } from "../domain/parser";
 
 // Minimal realistic HTML confirmed from HAR analysis
 const SEARCH_HTML = `

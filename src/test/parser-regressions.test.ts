@@ -1,7 +1,7 @@
 // src/test/parser-regressions.test.ts
 // Regression coverage for size and date parsing fixes in src/parser.ts.
 import { describe, expect, it } from "bun:test";
-import { parseSearchResults } from "../parser";
+import { parseSearchResults } from "../domain/parser";
 
 function searchRow(sizeText: string, dateTitle: string): string {
   return `

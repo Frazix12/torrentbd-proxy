@@ -1,8 +1,8 @@
 // src/test/reseed-store-pruning.test.ts
 // Regression coverage for ISO-based pruning of soft-deleted reseed history.
 import { describe, expect, it } from "bun:test";
-import { createReseedStore } from "../reseed-store";
-import type { ReseedRequestInput } from "../reseed-parser";
+import { createReseedStore } from "../reseed/reseed-store";
+import type { ReseedRequestInput } from "../reseed/reseed-parser";
 
 function request(id: string): ReseedRequestInput {
   return {

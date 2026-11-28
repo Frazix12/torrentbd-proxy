@@ -1,7 +1,7 @@
 // src/test/reseed-routes.test.ts
 import { describe, expect, it } from "bun:test";
-import { createReseedStore } from "../reseed-store";
-import type { ReseedSynchronizer } from "../reseed-sync";
+import { createReseedStore } from "../reseed/reseed-store";
+import type { ReseedSynchronizer } from "../reseed/reseed-sync";
 
 process.env.TBD_USERNAME = "test_user";
 process.env.TBD_PASSWORD = "test_password";

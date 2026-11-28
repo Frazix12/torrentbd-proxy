@@ -4,7 +4,7 @@ import {
   filterRequests,
   paginateRequests,
   sortRequests,
-} from "../reseed-ui.js";
+} from "../../web/reseed-ui.js";
 
 const rows = [
   {

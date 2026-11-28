@@ -1,8 +1,8 @@
 // src/test/torznab-escaping.test.ts
 // Regression coverage for XML escaping and API-key URL encoding in Torznab XML.
 import { describe, expect, it } from "bun:test";
-import { buildSearchXml } from "../torznab";
-import type { TorrentItem } from "../parser";
+import { buildSearchXml } from "../domain/torznab";
+import type { TorrentItem } from "../domain/parser";
 
 const ITEM: TorrentItem = {
   id: "777",

@@ -6,9 +6,9 @@ process.env.TBD_TOTP_SECRET ??= "JBSWY3DPEHPK3PXP";
 process.env.PROXY_API_KEY ??= "test-key";
 process.env.TBD_BASE_URL ??= "https://www.torrentbd.net";
 
-import { createReseedStore } from "../reseed-store";
-import { createReseedSynchronizer, syncReseedRequests } from "../reseed-sync";
-import type { StatusLevel } from "../status";
+import { createReseedStore } from "../reseed/reseed-store";
+import { createReseedSynchronizer, syncReseedRequests } from "../reseed/reseed-sync";
+import type { StatusLevel } from "../core/status";
 
 const makePage = (id: string, title: string, nextUrl: string | null = null) => `
 <table class="reseed-list">

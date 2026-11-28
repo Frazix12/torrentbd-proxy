@@ -2,7 +2,7 @@
 // Builds Torznab-compliant XML responses for Prowlarr.
 // Torznab spec: http://torznab.com/schemas/2015/feed
 
-import { config } from "./config";
+import { config } from "../core/config";
 import { CATEGORIES } from "./categories";
 import type { TorrentItem } from "./parser";
 

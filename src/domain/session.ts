@@ -5,11 +5,11 @@
 import { launchPersistentContext } from "cloakbrowser";
 import type { BrowserContext, Page } from "playwright-core";
 import { TOTP } from "otpauth";
-import { config } from "./config";
-import { runtimeStatus } from "./status";
-import { notify } from "./notify";
-import { metrics } from "./metrics";
-import { logger, safeError } from "./logger";
+import { config } from "../core/config";
+import { runtimeStatus } from "../core/status";
+import { notify } from "../core/notify";
+import { metrics } from "../core/metrics";
+import { logger, safeError } from "../core/logger";
 
 interface SessionCookie {
   name: string;

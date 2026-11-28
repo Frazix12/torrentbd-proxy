@@ -1,7 +1,7 @@
 // src/test/category-mapping-regressions.test.ts
 // Regression coverage for Torznab -> TBD search-group mapping fixes.
 import { describe, expect, it } from "bun:test";
-import { torznabCatsToGroups } from "../categories";
+import { torznabCatsToGroups } from "../domain/categories";
 
 describe("category mapping regressions", () => {
   it("maps 5002 to Documentaries ahead of the generic TV range", () => {

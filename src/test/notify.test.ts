@@ -19,8 +19,8 @@ global.fetch = (async (url: string | Request | URL, init?: RequestInit) => {
 }) as typeof fetch;
 
 // Now import notify (fetch is already patched)
-const { notify } = await import("../notify");
-const { config } = await import("../config");
+const { notify } = await import("../core/notify");
+const { config } = await import("../core/config");
 
 describe("notify", () => {
   it("is a no-op when notifyWebhookUrl is empty", async () => {

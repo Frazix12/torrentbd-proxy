@@ -1,6 +1,6 @@
 // src/test/config.test.ts
 import { describe, it, expect } from "bun:test";
-import { DEFAULT_PORT } from "../config";
+import { DEFAULT_PORT } from "../core/config";
 
 describe("config", () => {
   it("reads values from env", () => {
@@ -23,7 +23,7 @@ describe("config", () => {
   });
 
   it("provides default cloak profile directory", () => {
-    const { config } = require("../config");
+    const { config } = require("../core/config");
     expect(config.cloakProfileDir).toBe(
       process.env.CLOAK_PROFILE_DIR ?? "/data/cloak-profile",
     );

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { rateLimit } from "../rate-limit";
+import { rateLimit } from "../core/rate-limit";
 
 describe("rateLimit", () => {
   it("allows requests under the limit", () => {

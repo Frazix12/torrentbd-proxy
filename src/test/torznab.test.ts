@@ -1,7 +1,7 @@
 // src/test/torznab.test.ts
 import { describe, it, expect } from "bun:test";
-import { buildCapsXml, buildSearchXml, buildErrorXml } from "../torznab";
-import type { TorrentItem } from "../parser";
+import { buildCapsXml, buildSearchXml, buildErrorXml } from "../domain/torznab";
+import type { TorrentItem } from "../domain/parser";
 
 const SAMPLE_ITEM: TorrentItem = {
   id: "1279583",

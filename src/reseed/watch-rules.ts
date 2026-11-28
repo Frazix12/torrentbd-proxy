@@ -3,9 +3,9 @@
 // UI search; when its result fingerprint changes, a webhook notification is sent.
 
 import { Database } from "bun:sqlite";
-import { config } from "./config";
-import { notify } from "./notify";
-import { logger } from "./logger";
+import { config } from "../core/config";
+import { notify } from "../core/notify";
+import { logger } from "../core/logger";
 import { createHash } from "node:crypto";
 
 export interface WatchRule {

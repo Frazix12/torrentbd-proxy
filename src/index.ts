@@ -4,43 +4,36 @@
 
 import { Hono } from "hono";
 import type { Context } from "hono";
-import { config, validateRuntimeConfig } from "./config";
-import { torznabCatsToGroups } from "./categories";
-import {
-  searchTorrents,
-  browseTorrents,
-  downloadTorrent,
-  fetchReseedPage,
-} from "./tbd-client";
-import { parseSearchResults, parseBrowseResults, type TorrentItem } from "./parser";
-import { parseReseedPage } from "./reseed-parser";
-import { createReseedStore, type ReseedStore } from "./reseed-store";
+import { config, validateRuntimeConfig } from "./core/config";
+import { downloadTorrent, fetchReseedPage } from "./domain/tbd-client";
+import { parseReseedPage } from "./reseed/reseed-parser";
+import { createReseedStore, type ReseedStore } from "./reseed/reseed-store";
 import {
   createReseedSynchronizer,
   type ReseedSynchronizer,
-} from "./reseed-sync";
-import { buildCapsXml, buildSearchXml, buildErrorXml } from "./torznab";
-import { cache } from "./cache";
-import { runtimeStatus } from "./status";
-import { renderDashboard } from "./dashboard";
-import { renderReseedDashboard } from "./reseed-dashboard";
+} from "./reseed/reseed-sync";
+import { buildCapsXml, buildSearchXml, buildErrorXml } from "./domain/torznab";
+import { cache } from "./core/cache";
+import { runtimeStatus } from "./core/status";
+import { renderDashboard } from "./webui/dashboard";
+import { renderReseedDashboard } from "./reseed/reseed-dashboard";
 import {
   runAllFeatureChecks,
   startPeriodicHealthChecks,
   stopPeriodicHealthChecks,
-} from "./health-check";
-import { rateLimit, getClientIp } from "./rate-limit";
+} from "./domain/health-check";
+import { rateLimit, getClientIp } from "./core/rate-limit";
 import {
   requireApiKey,
   requireDashboardAuth,
   dashboardAuthRequired,
-} from "./auth";
-import { logger, redact, safeError } from "./logger";
-import { metrics, renderPrometheus } from "./metrics";
-import { singleFlight } from "./inflight";
-import { magnetFromTorrent } from "./torrent";
-import { watchRules, evaluateWatchRules } from "./watch-rules";
-import { invalidateSession, closeSessionContext } from "./session";
+} from "./core/auth";
+import { logger, redact, safeError } from "./core/logger";
+import { metrics, renderPrometheus } from "./core/metrics";
+import { getProxyBase, runSearch, SEARCH_TYPES } from "./domain/search";
+import { magnetFromTorrent } from "./domain/torrent";
+import { watchRules, evaluateWatchRules } from "./reseed/watch-rules";
+import { invalidateSession, closeSessionContext } from "./domain/session";
 
 validateRuntimeConfig();
 
@@ -112,150 +105,6 @@ export interface AppDeps {
   downloader?: typeof downloadTorrent;
 }
 
-/** Derive a safe absolute base URL for enclosure links. */
-function getProxyBase(c: Context): string {
-  if (config.publicBaseUrl) return config.publicBaseUrl;
-  const rawHost = c.req.header("host") ?? new URL(c.req.url).host;
-  // Reject anything that is not a plain host[:port] to avoid header injection.
-  if (!/^[A-Za-z0-9.\-:[\]]+$/.test(rawHost)) {
-    return `http://localhost:${config.port}`;
-  }
-  // Only honor forwarded headers from an explicitly trusted reverse proxy.
-  const forwarded = config.trustProxy
-    ? c.req.header("x-forwarded-proto")?.split(",")[0]?.trim()?.toLowerCase()
-    : undefined;
-  const scheme = forwarded === "https" || forwarded === "http" ? forwarded : "http";
-  return `${scheme}://${rawHost}`;
-}
-
-/** Map Torznab search parameters onto a TorrentBD search string. */
-function buildSearchQuery(c: Context): string {
-  let q = c.req.query("q")?.trim() ?? "";
-  const imdbid = c.req.query("imdbid");
-  const tmdbid = c.req.query("tmdbid");
-  const season = c.req.query("season");
-  const episode = c.req.query("ep");
-  const artist = c.req.query("artist");
-  const album = c.req.query("album");
-  const author = c.req.query("author");
-
-  if (!q && imdbid) q = `imdb:${imdbid}`;
-  if (!q && tmdbid) q = `tmdb:${tmdbid}`;
-  if (!q && (artist || album)) q = [artist, album].filter(Boolean).join(" ");
-  if (!q && author) q = author;
-
-  if (season) {
-    const seasonTag = `S${String(season).padStart(2, "0")}`;
-    const epTag = episode ? `E${String(episode).padStart(2, "0")}` : "";
-    const tag = `${seasonTag}${epTag}`;
-    if (q && !q.toUpperCase().includes(tag)) q = `${q} ${tag}`;
-  }
-  return q;
-}
-
-interface SearchResult {
-  items: TorrentItem[];
-  proxyBase: string;
-}
-
-const PAGE_SIZE = 100;
-const SEARCH_TYPES = ["search", "tvsearch", "movie", "music", "book"];
-const SORTABLE_FIELDS = new Set(["added", "size", "seeders", "title"]);
-
-function clampInt(raw: string | undefined, fallback: number, min: number, max: number): number {
-  const parsed = Number.parseInt(raw ?? "", 10);
-  return Number.isFinite(parsed) ? Math.min(max, Math.max(min, parsed)) : fallback;
-}
-
-function sortItems(items: TorrentItem[], sort: string | undefined): TorrentItem[] {
-  if (!sort || !SORTABLE_FIELDS.has(sort)) return items;
-  return [...items].sort((a, b) => {
-    if (sort === "title") return a.title.localeCompare(b.title);
-    if (sort === "size") return (b.sizeBytes ?? 0) - (a.sizeBytes ?? 0);
-    if (sort === "seeders") return (b.seeders ?? 0) - (a.seeders ?? 0);
-    return b.publishDate.getTime() - a.publishDate.getTime();
-  });
-}
-
-/** Shared search pipeline used by both Torznab XML and the UI JSON endpoint. */
-async function runSearch(c: Context): Promise<SearchResult> {
-  const query = buildSearchQuery(c);
-  const cats = c.req.query("cat");
-  const sort = c.req.query("sort") ?? undefined;
-  const limit = clampInt(c.req.query("limit"), 100, 1, 100);
-  const offset = clampInt(c.req.query("offset"), 0, 0, 10_000);
-  const proxyBase = getProxyBase(c);
-
-  // Fetch only the upstream pages that contain the requested window.
-  const firstPage = Math.floor(offset / PAGE_SIZE) + 1;
-  const lastPage = Math.ceil((offset + limit) / PAGE_SIZE);
-  const cacheKey = `items|${query}|${cats ?? ""}|${firstPage}-${lastPage}`;
-
-  type StoredItem = Omit<TorrentItem, "publishDate"> & {
-    publishDate: string | number;
-  };
-  const revive = (raw: string): TorrentItem[] =>
-    (JSON.parse(raw) as StoredItem[]).map((item) => ({
-      ...item,
-      publishDate: new Date(item.publishDate),
-    }));
-
-  let combined: TorrentItem[] | undefined;
-  let stale: TorrentItem[] | undefined;
-  const cached = cache.entry(cacheKey);
-  const staleAge = cached?.ageSeconds ?? 0;
-  if (cached) {
-    try {
-      combined = revive(cached.value);
-      if (cached.fresh) metrics.cacheHit();
-      else {
-        stale = combined;
-        combined = undefined;
-      }
-    } catch {
-      // Corrupt entry — ignore and refetch.
-    }
-  }
-
-  if (!combined) {
-    metrics.cacheMiss();
-    try {
-      combined = await singleFlight(cacheKey, async () => {
-        const groups = torznabCatsToGroups(cats);
-        const useSearch = Boolean(query) || groups.length > 0;
-        const seen = new Set<string>();
-        const collected: TorrentItem[] = [];
-        for (let page = firstPage; page <= lastPage; page++) {
-          const html = useSearch
-            ? await searchTorrents(query, groups, page)
-            : await browseTorrents(page);
-          const parsed = useSearch
-            ? parseSearchResults(html)
-            : parseBrowseResults(html);
-          for (const item of parsed) {
-            if (seen.has(item.id)) continue;
-            seen.add(item.id);
-            collected.push(item);
-          }
-        }
-        return collected;
-      });
-      cache.set(cacheKey, JSON.stringify(combined));
-    } catch (err) {
-      // Serve stale results on upstream failure rather than failing the request.
-      if (!stale) throw err;
-      metrics.cacheStaleHit(staleAge);
-      logger.warn("search", `Using stale cache after upstream failure: ${safeError(err)}`);
-      combined = stale;
-    }
-  }
-
-  const start = offset % PAGE_SIZE;
-  const items = sortItems(combined.slice(start, start + limit), sort);
-  metrics.search();
-  return { items, proxyBase };
-}
-
 async function withUiSecurityHeaders(response: Response): Promise<Response> {
   const headers = new Headers(response.headers);
   headers.set("X-Content-Type-Options", "nosniff");
@@ -285,7 +134,7 @@ async function withUiSecurityHeaders(response: Response): Promise<Response> {
 
 async function serveUiFile(name: string, contentType: string): Promise<Response> {
   try {
-    const file = Bun.file(new URL(`./ui/${name}`, import.meta.url));
+    const file = Bun.file(new URL(`../web/${name}`, import.meta.url));
     if (!(await file.exists())) throw new Error("not found");
     return await withUiSecurityHeaders(
       new Response(file, { headers: { "Content-Type": contentType } }),
@@ -398,7 +247,7 @@ function createApp(deps?: AppDeps): Hono {
   );
 
   app.get("/reseed-ui.js", requireDashboardAuth, () => {
-    return new Response(Bun.file(new URL("./reseed-ui.js", import.meta.url)), {
+    return new Response(Bun.file(new URL("../web/reseed-ui.js", import.meta.url)), {
       headers: { "Content-Type": "text/javascript; charset=utf-8" },
     });
   });

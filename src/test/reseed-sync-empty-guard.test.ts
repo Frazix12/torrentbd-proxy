@@ -2,9 +2,9 @@
 // Regression coverage for refusing to wipe a populated snapshot when the
 // upstream serves a *recognized* empty reseed page (headers, zero rows).
 import { describe, expect, it, mock } from "bun:test";
-import { createReseedStore } from "../reseed-store";
-import { syncReseedRequests } from "../reseed-sync";
-import type { ReseedRequestInput } from "../reseed-parser";
+import { createReseedStore } from "../reseed/reseed-store";
+import { syncReseedRequests } from "../reseed/reseed-sync";
+import type { ReseedRequestInput } from "../reseed/reseed-parser";
 
 const RECOGNIZED_EMPTY_PAGE = `
 <table class="reseed-req-table">

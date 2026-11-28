@@ -1,6 +1,6 @@
 // src/test/dashboard.test.ts
 import { describe, expect, it } from "bun:test";
-import { renderDashboard } from "../dashboard";
+import { renderDashboard } from "../webui/dashboard";
 import server from "../index";
 
 describe("dashboard", () => {

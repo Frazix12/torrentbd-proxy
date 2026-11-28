@@ -4,10 +4,10 @@
 // Transient Cloudflare challenges are retried with the SAME session first —
 // invalidating immediately on every 403 caused a re-login storm.
 
-import { config } from "./config";
+import { config } from "../core/config";
 import { getSessionHeaders, invalidateSession } from "./session";
-import { logger, safeError } from "./logger";
-import { metrics } from "./metrics";
+import { logger, safeError } from "../core/logger";
+import { metrics } from "../core/metrics";
 
 const BASE = config.tbdBaseUrl;
 

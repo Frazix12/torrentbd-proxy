@@ -1,8 +1,8 @@
 // src/health-check.ts
 // Runs automated feature tests periodically and updates dashboard status.
 
-import { config } from "./config";
-import { runtimeStatus, type FeatureState } from "./status";
+import { config } from "../core/config";
+import { runtimeStatus, type FeatureState } from "../core/status";
 import { getSessionHeaders, SESSION_COOKIE_NAMES } from "./session";
 import {
   searchTorrents,
@@ -11,8 +11,8 @@ import {
 } from "./tbd-client";
 import { parseSearchResults, parseBrowseResults } from "./parser";
 import { buildCapsXml } from "./torznab";
-import { notify } from "./notify";
-import { logger, safeError } from "./logger";
+import { notify } from "../core/notify";
+import { logger, safeError } from "../core/logger";
 
 const consecutiveFailures = new Map<string, number>();
 const notifiedFailures = new Set<string>();

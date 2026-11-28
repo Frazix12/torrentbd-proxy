@@ -4,7 +4,7 @@ import {
   torznabCatsToGroups,
   tbdTitleToTorznabId,
   CATEGORIES,
-} from "../categories";
+} from "../domain/categories";
 
 describe("torznabCatsToGroups", () => {
   it("returns [] for undefined (search all)", () => {

@@ -4,7 +4,7 @@ import {
   getSessionCookieNames,
   hasSessionCookie,
   shouldReuseStoredCookies,
-} from "../session";
+} from "../domain/session";
 
 describe("stored session selection", () => {
   it("detects when session cookies are absent", () => {

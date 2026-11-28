@@ -1,6 +1,6 @@
 // src/test/reseed-dashboard.test.ts
 import { describe, expect, it } from "bun:test";
-import { renderReseedDashboard } from "../reseed-dashboard";
+import { renderReseedDashboard } from "../reseed/reseed-dashboard";
 
 describe("reseed-dashboard", () => {
   it("renders accessible controls, summary cards, table, and script module", () => {

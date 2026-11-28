@@ -1,6 +1,6 @@
 // Tests for runtime status tracking and log eviction.
 import { describe, expect, it } from "bun:test";
-import { createRuntimeStatus, type StatusEvent } from "../status";
+import { createRuntimeStatus, type StatusEvent } from "../core/status";
 
 describe("runtime status", () => {
   it("tracks session state and keeps only recent events", () => {

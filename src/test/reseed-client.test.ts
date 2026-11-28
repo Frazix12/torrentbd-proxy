@@ -9,15 +9,15 @@ process.env.TBD_BASE_URL = "https://www.torrentbd.net";
 const getSessionHeaders = mock(async () => ({ Cookie: "sid=test" }));
 const invalidateSession = mock(() => {});
 
-const actualSession = await import("../session");
+const actualSession = await import("../domain/session");
 
-mock.module("../session", () => ({
+mock.module("../domain/session", () => ({
   ...actualSession,
   getSessionHeaders,
   invalidateSession,
 }));
 
-const { fetchReseedPage } = await import("../tbd-client");
+const { fetchReseedPage } = await import("../domain/tbd-client");
 const originalFetch = globalThis.fetch;
 
 function upstreamResponse(body: string, url: string, status = 200): Response {

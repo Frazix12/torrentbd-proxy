@@ -1,10 +1,10 @@
 import { describe, expect, it } from "bun:test";
 import { createApp } from "../index";
-import { config } from "../config";
-import { redact } from "../logger";
-import { safeEqual } from "../auth";
-import { singleFlight } from "../inflight";
-import { metrics } from "../metrics";
+import { config } from "../core/config";
+import { redact } from "../core/logger";
+import { safeEqual } from "../core/auth";
+import { singleFlight } from "../core/inflight";
+import { metrics } from "../core/metrics";
 
 describe("security & infrastructure", () => {
   it("redacts API keys and dashboard keys from log strings", () => {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { createReseedStore } from "../reseed-store";
+import { createReseedStore } from "../reseed/reseed-store";
 
 const first = {
   torrentId: "42",
@@ -164,7 +164,7 @@ describe("reseed store", () => {
     process.env.TBD_PASSWORD = process.env.TBD_PASSWORD || "test";
     process.env.TBD_TOTP_SECRET = process.env.TBD_TOTP_SECRET || "SECRET";
     process.env.PROXY_API_KEY = process.env.PROXY_API_KEY || "key";
-    const { config } = await import("../config");
+    const { config } = await import("../core/config");
     expect(config.reseedDbPath).toBe(":memory:");
   });
 });

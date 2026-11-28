@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { parseReseedPage } from "../reseed-parser";
+import { parseReseedPage } from "../reseed/reseed-parser";
 
 const page = `
 <table class="reseed-list">

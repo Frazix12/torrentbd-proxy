@@ -8,10 +8,10 @@ import {
   type ReseedRequestInput,
 } from "./reseed-parser";
 import type { ReseedStore } from "./reseed-store";
-import { runtimeStatus, type StatusLevel } from "./status";
-import { notify } from "./notify";
-import { safeError } from "./logger";
-import { config } from "./config";
+import { runtimeStatus, type StatusLevel } from "../core/status";
+import { notify } from "../core/notify";
+import { safeError } from "../core/logger";
+import { config } from "../core/config";
 
 export interface ReseedSyncDeps {
   baseUrl?: string;
@@ -29,7 +29,7 @@ export interface ReseedSynchronizer {
 }
 
 async function defaultFetchPage(url?: string): Promise<string> {
-  const { fetchReseedPage } = await import("./tbd-client");
+  const { fetchReseedPage } = await import("../domain/tbd-client");
   return fetchReseedPage(url);
 }
 
